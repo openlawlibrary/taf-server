@@ -10,11 +10,18 @@ and this project adheres to a _modified_ form of _[Semantic Versioning][semver]_
 
 ### Added
 
+- Store the title of each document element and collection as of one publication version in a
+  new `element_title` table, read from `dcterms:title` in the RDF repository. Keyed by
+  publication version and url, so a title can be resolved as of any point in the archive's
+  history rather than only its current value ([#151])
+
 ### Changed
 
 ### Fixed
 
 ### Removed
+
+[#151]: https://github.com/openlawlibrary/taf-server/pull/151
 
 ## [v0.8.1]
 
