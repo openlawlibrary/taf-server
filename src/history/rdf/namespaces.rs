@@ -33,6 +33,7 @@ pub mod dcterms {
 
     namespace! {
         "http://purl.org/dc/terms/",
-        available
+        available,
+        title
     }
 }
