@@ -13,6 +13,8 @@ pub mod document;
 pub mod document_change;
 /// module for interacting with the `document_element` table.
 pub mod document_element;
+/// module for interacting with the `element_title` table.
+pub mod element_title;
 /// module for interacting with the `fonds` table.
 pub mod fonds;
 /// module for interacting with the `library` table.
