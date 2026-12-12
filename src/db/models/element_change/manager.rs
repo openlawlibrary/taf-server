@@ -15,14 +15,15 @@ const BUILD_REASON_SEPARATOR: char = '\u{1f}';
 /// The number of changes recorded at one URL and below it.
 ///
 /// This query counts the same rows that [`FIND_CHANGES_UNDER_URL`] returns.
-/// That query joins the build reasons and the titles with a LEFT JOIN, and it
-/// groups by a primary key. Neither operation changes the number of rows.
+/// The two read the same two streams and group them the same way, because
+/// `sqlx` takes a statement that the program did not build at run time.
+/// Change one, and change the other with it.
 ///
 /// `$1` is the publication id. `$2` is the fonds. `$3` is the requested URL.
 /// `$4` to `$7` are the two half-open ranges of the URLs below it.
 const COUNT_CHANGES_UNDER_URL: &str = "
     SELECT COUNT(*) FROM (
-    SELECT dc.publication_version_id, dc.doc_mpath
+    SELECT dc.publication_version_id AS pvid, dc.doc_mpath AS mpath
     FROM document_change dc
     JOIN publication_has_publication_versions phpv
         ON dc.publication_version_id = phpv.publication_version_id
@@ -36,29 +37,55 @@ const COUNT_CHANGES_UNDER_URL: &str = "
              OR (de.url >= $4 AND de.url < $5)
              OR (de.url >= $6 AND de.url < $7))
     GROUP BY dc.publication_version_id, dc.doc_mpath
+    UNION ALL
+    SELECT lc.publication_version_id AS pvid, lc.library_mpath AS mpath
+    FROM library_change lc
+    JOIN publication_has_publication_versions phpv
+        ON lc.publication_version_id = phpv.publication_version_id
+    JOIN publication_version pv
+        ON phpv.publication_version_id = pv.id
+    JOIN library lib
+        ON lib.mpath = lc.library_mpath
+    WHERE phpv.publication_id = $1
+        AND lib.fonds = $2
+        AND (lib.url = $3
+             OR (lib.url >= $4 AND lib.url < $5)
+             OR (lib.url >= $6 AND lib.url < $7))
+    GROUP BY lc.publication_version_id, lc.library_mpath
     )
 ";
 
 /// One page of the changes recorded at one URL and below it. The newest
 /// version is first, then the order is by URL, then by materialized path.
 ///
-/// The last key separates two elements that have one URL. Without it, such a
-/// pair has no fixed order. A row can then move to a different page between
-/// two requests.
+/// The query reads the two streams of change that a library records and puts
+/// them in one order. `document_change` holds what happened to the elements
+/// of a document. `library_change` holds what happened to a collection, which
+/// is a folder of the archive with a url of its own. The column
+/// `is_collection` tells the two apart.
 ///
-/// The query groups the rows by element and by version. An element can be
-/// added and become legally effective on one date. It is then one row with
-/// two statuses. Two rows show the reader two events.
+/// The last sort key separates two elements that have one URL. Without it,
+/// such a pair has no fixed order. A row can then move to a different page
+/// between two requests.
+///
+/// The query groups the rows of each stream by element and by version. An
+/// element can be added and become legally effective on one date. It is then
+/// one row with two statuses. Two rows show the reader two events. The
+/// primary key of each stream already makes the statuses of one group
+/// different from each other.
 ///
 /// The note of the library is the same in each row of a group. The note
 /// belongs to the element, and not to the status. `MAX` takes the one value
 /// that the rows share. A document can have more than one build reason, and
 /// the query joins the reasons into one value. The code that follows divides
-/// them again.
+/// them again. A collection has neither a note nor a build reason.
 ///
 /// `$1` to `$7` are as in [`COUNT_CHANGES_UNDER_URL`]. `$8` is the limit and
 /// `$9` the offset.
 const FIND_CHANGES_UNDER_URL: &str = "
+    SELECT codified_date, doc_mpath, url, title, statuses, change_reason,
+           build_reasons, is_collection
+    FROM (
     SELECT
         pv.version AS codified_date,
         dc.doc_mpath AS doc_mpath,
@@ -66,7 +93,8 @@ const FIND_CHANGES_UNDER_URL: &str = "
         et.title AS title,
         group_concat(dc.status) AS statuses,
         MAX(dc.change_reason) AS change_reason,
-        group_concat(dbr.reason, char(31)) AS build_reasons
+        group_concat(dbr.reason, char(31)) AS build_reasons,
+        0 AS is_collection
     FROM document_change dc
     JOIN publication_has_publication_versions phpv
         ON dc.publication_version_id = phpv.publication_version_id
@@ -86,7 +114,34 @@ const FIND_CHANGES_UNDER_URL: &str = "
              OR (de.url >= $4 AND de.url < $5)
              OR (de.url >= $6 AND de.url < $7))
     GROUP BY dc.publication_version_id, dc.doc_mpath
-    ORDER BY pv.version DESC, de.url ASC, dc.doc_mpath ASC
+    UNION ALL
+    SELECT
+        pv.version AS codified_date,
+        lc.library_mpath AS doc_mpath,
+        lib.url AS url,
+        et.title AS title,
+        group_concat(lc.status) AS statuses,
+        NULL AS change_reason,
+        NULL AS build_reasons,
+        1 AS is_collection
+    FROM library_change lc
+    JOIN publication_has_publication_versions phpv
+        ON lc.publication_version_id = phpv.publication_version_id
+    JOIN publication_version pv
+        ON phpv.publication_version_id = pv.id
+    JOIN library lib
+        ON lib.mpath = lc.library_mpath
+    LEFT JOIN element_title et
+        ON et.publication_version_id = lc.publication_version_id
+        AND et.url = lib.url
+    WHERE phpv.publication_id = $1
+        AND lib.fonds = $2
+        AND (lib.url = $3
+             OR (lib.url >= $4 AND lib.url < $5)
+             OR (lib.url >= $6 AND lib.url < $7))
+    GROUP BY lc.publication_version_id, lc.library_mpath
+    )
+    ORDER BY codified_date DESC, url ASC, doc_mpath ASC
     LIMIT $8 OFFSET $9
 ";
 
@@ -159,6 +214,9 @@ struct ElementChangeRow {
     /// [`BUILD_REASON_SEPARATOR`] between them. The value is `None` if the
     /// document has no build reason.
     build_reasons: Option<String>,
+    /// 1 if the row comes from `library_change`, and 0 if it comes from
+    /// `document_change`.
+    is_collection: i64,
 }
 
 impl From<ElementChangeRow> for ElementChange {
@@ -188,6 +246,7 @@ impl From<ElementChangeRow> for ElementChange {
             change_reason: row.change_reason,
             build_reasons,
             previous_date: None,
+            is_collection: row.is_collection != 0,
         }
     }
 }
@@ -276,40 +335,90 @@ impl super::Manager for DatabaseConnection {
     }
 }
 
+/// The head of the query that reads the dates on which document elements
+/// changed, up to the publication id it binds.
+const DOCUMENT_CHANGE_DATES: &str = "
+        SELECT dc.doc_mpath AS mpath, pv.version AS codified_date
+        FROM document_change dc
+        JOIN publication_has_publication_versions phpv
+            ON dc.publication_version_id = phpv.publication_version_id
+        JOIN publication_version pv
+            ON phpv.publication_version_id = pv.id
+        WHERE phpv.publication_id = ";
+
+/// The head of the query that reads the dates on which collections changed,
+/// up to the publication id it binds.
+const COLLECTION_CHANGE_DATES: &str = "
+        SELECT lc.library_mpath AS mpath, pv.version AS codified_date
+        FROM library_change lc
+        JOIN publication_has_publication_versions phpv
+            ON lc.publication_version_id = phpv.publication_version_id
+        JOIN publication_version pv
+            ON phpv.publication_version_id = pv.id
+        WHERE phpv.publication_id = ";
+
 /// Each codified date on which an element of `changes` changed. The dates are
 /// in increasing order and hold no repeated value. The materialized path is
 /// the key.
 ///
-/// This is a second query, and not a subquery in the query for the page. The
-/// page holds a limited number of elements, so this query stays one small
+/// The two streams are read one after the other, because a collection and a
+/// document element keep their changes in different tables. One map holds
+/// both: a document path starts with the title of its document, and a
+/// collection path with the name of the RDF repository, so the two kinds
+/// never collide.
+///
+/// These are second queries, and not subqueries in the query for the page.
+/// The page holds a limited number of elements, so each stays one small
 /// indexed read, also when there are many elements below the requested URL.
 async fn change_dates_for(
     db: &DatabaseConnection,
     changes: &[ElementChange],
     publication_id: &str,
 ) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
-    let mut mpaths: Vec<&String> = changes.iter().map(|change| &change.doc_mpath).collect();
-    mpaths.sort();
-    mpaths.dedup();
-    if mpaths.is_empty() {
-        return Ok(BTreeMap::new());
+    let mut history: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (is_collection, head, column) in [
+        (false, DOCUMENT_CHANGE_DATES, "dc.doc_mpath"),
+        (true, COLLECTION_CHANGE_DATES, "lc.library_mpath"),
+    ] {
+        let mut mpaths: Vec<&String> = changes
+            .iter()
+            .filter(|change| change.is_collection == is_collection)
+            .map(|change| &change.doc_mpath)
+            .collect();
+        mpaths.sort();
+        mpaths.dedup();
+        if mpaths.is_empty() {
+            continue;
+        }
+        for (mpath, date) in dates_for_mpaths(db, publication_id, &mpaths, head, column).await? {
+            history.entry(mpath).or_default().push(date);
+        }
     }
+    for dates in history.values_mut() {
+        dates.sort();
+        dates.dedup();
+    }
+    Ok(history)
+}
 
-    let mut builder = QueryBuilder::new(
-        "
-        SELECT dc.doc_mpath AS doc_mpath, pv.version AS codified_date
-        FROM document_change dc
-        JOIN publication_has_publication_versions phpv
-            ON dc.publication_version_id = phpv.publication_version_id
-        JOIN publication_version pv
-            ON phpv.publication_version_id = pv.id
-        WHERE phpv.publication_id = ",
-    );
+/// The `(materialized path, codified date)` pair of each change recorded for
+/// `mpaths` in one publication.
+///
+/// `head` selects the stream to read and `column` names the path column of
+/// that stream.
+async fn dates_for_mpaths(
+    db: &DatabaseConnection,
+    publication_id: &str,
+    mpaths: &[&String],
+    head: &str,
+    column: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let mut builder = QueryBuilder::new(head);
     builder.push_bind(publication_id.to_owned());
-    builder.push(" AND dc.doc_mpath IN (");
+    builder.push(format!(" AND {column} IN ("));
     let mut separated = builder.separated(", ");
     for mpath in mpaths {
-        separated.push_bind(mpath.clone());
+        separated.push_bind((*mpath).clone());
     }
     separated.push_unseparated(")");
 
@@ -322,16 +431,7 @@ async fn change_dates_for(
                 .await?
         }
     };
-
-    let mut history: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (mpath, date) in rows {
-        history.entry(mpath).or_default().push(date);
-    }
-    for dates in history.values_mut() {
-        dates.sort();
-        dates.dedup();
-    }
-    Ok(history)
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -349,6 +449,7 @@ mod tests {
             statuses: Some("0".to_owned()),
             change_reason: None,
             build_reasons: build_reasons.map(ToOwned::to_owned),
+            is_collection: 0,
         }
     }
 

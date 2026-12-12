@@ -16,6 +16,11 @@
 //!   records `effective`, the element also has the status `Element
 //!   effective`. The item gives that data one time only.
 //!
+//! A change to a collection carries none of these three. A collection is a
+//! folder of the archive, for example `/us/nsn/mohican/council/resolutions`.
+//! The library records only what happened to it, so its item says that and
+//! nothing more.
+//!
 //! The text for the reader is plain language. The status tokens that a client
 //! filters on stay in the categories of the item.
 use chrono::{NaiveDate, TimeZone as _, Utc};
@@ -82,6 +87,10 @@ fn phrasing_for(change: &ElementChange, display_date: &str) -> Phrasing {
     let removed = has(&Status::ElementRemoved);
     let root = change.is_document_root();
 
+    if change.is_collection {
+        return collection_phrasing(added, removed, effective, display_date);
+    }
+
     let (title_prefix, happened) = if added && effective {
         (
             "New",
@@ -121,6 +130,46 @@ fn phrasing_for(change: &ElementChange, display_date: &str) -> Phrasing {
         )
     };
 
+    Phrasing {
+        title_prefix,
+        happened,
+        was_added: added,
+    }
+}
+
+/// The words for the statuses of one collection.
+///
+/// The title names the kind, because a reader who reads down a list of titles
+/// cannot otherwise tell a folder of the archive from a document in it. The
+/// description then needs no second mention of it.
+///
+/// The archive records only `Element added` and `Element changed` against a
+/// collection today. The other two statuses have words here as well, so that
+/// a feed reports them if a later version of the ingest writes them.
+fn collection_phrasing(
+    added: bool,
+    removed: bool,
+    effective: bool,
+    display_date: &str,
+) -> Phrasing {
+    let (title_prefix, happened) = if added {
+        ("New collection", format!("Added on {display_date}."))
+    } else if removed {
+        (
+            "Removed collection",
+            format!("Removed in the version of {display_date}."),
+        )
+    } else if effective {
+        (
+            "Collection in effect",
+            format!("Took legal effect on {display_date}."),
+        )
+    } else {
+        (
+            "Updated collection",
+            format!("Updated in the version of {display_date}."),
+        )
+    };
     Phrasing {
         title_prefix,
         happened,
@@ -366,6 +415,20 @@ mod tests {
             None,
             vec![],
         )
+    }
+
+    /// A change to a collection, which is a folder of the archive.
+    fn collection(statuses: Vec<i64>) -> ElementChange {
+        ElementChange::new(
+            "2024-09-03".to_owned(),
+            "test_org/law-rdf|us/nsn/mohican/council/bylaws|".to_owned(),
+            "/us/nsn/mohican/council/bylaws".to_owned(),
+            Some("Committee By-Laws.".to_owned()),
+            statuses,
+            None,
+            vec![],
+        )
+        .as_collection()
     }
 
     /// A change to a document.
@@ -731,6 +794,67 @@ mod tests {
         let item = build("https://example.com", &document(vec![0], vec![]));
 
         assert_eq!(item.pub_date(), Some("Thu, 28 Jan 2021 00:00:00 +0000"));
+    }
+
+    #[test]
+    fn a_collection_names_its_kind_in_the_title() {
+        // A reader who reads down a list of titles cannot otherwise tell a
+        // folder of the archive from a document in it.
+        assert_eq!(
+            build("https://example.com", &collection(vec![0])).title(),
+            Some("New collection: Committee By-Laws.")
+        );
+        assert_eq!(
+            build("https://example.com", &collection(vec![2])).title(),
+            Some("Updated collection: Committee By-Laws.")
+        );
+        assert_eq!(
+            build("https://example.com", &collection(vec![3])).title(),
+            Some("Removed collection: Committee By-Laws.")
+        );
+        assert_eq!(
+            build("https://example.com", &collection(vec![1])).title(),
+            Some("Collection in effect: Committee By-Laws.")
+        );
+    }
+
+    #[test]
+    fn a_collection_does_not_repeat_its_kind_in_the_description() {
+        let added = description_of(&collection(vec![0]));
+        let changed = description_of(&collection(vec![2]));
+
+        assert_eq!(added, "<p>Added on September 03, 2024.</p>");
+        // A collection that changed with no earlier version says so,
+        // exactly as an element does.
+        assert_eq!(
+            changed,
+            "<p>Updated in the version of September 03, 2024. First recorded change.</p>"
+        );
+    }
+
+    #[test]
+    fn a_collection_is_never_reported_as_a_document() {
+        // `is_document_root` decides whether the text speaks about the
+        // library or about a version, and a collection is neither.
+        let change = collection(vec![0]);
+
+        assert!(!change.is_document_root(), "{change:?}");
+        assert!(
+            !description_of(&change).contains("Added to this library"),
+            "{change:?}"
+        );
+    }
+
+    #[test]
+    fn a_collection_links_to_a_compare_against_its_previous_change() {
+        let change = collection(vec![2]).with_previous_date(Some("2021-01-28".to_owned()));
+
+        let description = description_of(&change);
+
+        assert!(
+            description.contains("<a href=\"https://example.com/_compare/2021-01-28/2024-09-03/us/nsn/mohican/council/bylaws\">See what changed</a> since January 28, 2021."),
+            "{description}"
+        );
     }
 
     #[test]
