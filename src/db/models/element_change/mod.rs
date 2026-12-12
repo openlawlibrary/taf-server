@@ -12,6 +12,12 @@
 //! be added and become legally effective on one day. It then has the status
 //! `Element added` and the status `Element effective`. This is one event to
 //! report, and not two.
+//!
+//! A library records two streams of change, and this module reads both. The
+//! first is `document_change`: what happened to the elements of a document.
+//! The second is `library_change`: what happened to a collection, which is a
+//! folder of the archive with a url of its own. A collection carries no
+//! change reason and no build reason.
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +70,10 @@ pub struct ElementChange {
     /// The materialized path of the element that changed. This path
     /// identifies the element. Two elements can have one url, but each
     /// element has its own materialized path.
+    ///
+    /// A collection holds its own materialized path here. The two kinds of
+    /// path never collide: a document path starts with the title of its
+    /// document, and a collection path with the name of the RDF repository.
     pub doc_mpath: String,
     /// The url of the element that changed.
     pub url: String,
@@ -100,6 +110,13 @@ pub struct ElementChange {
     /// The first recorded change to an element has `None`, because there is
     /// no earlier version to compare.
     pub previous_date: Option<String>,
+    /// True if this change is to a collection, and false if it is to an
+    /// element of a document.
+    ///
+    /// A collection is a folder of the archive, for example
+    /// `/us/nsn/mohican/council/resolutions`. It has a url and a title of its
+    /// own, and `library_change` records what each version did to it.
+    pub is_collection: bool,
 }
 
 impl ElementChange {
@@ -123,6 +140,16 @@ impl ElementChange {
             change_reason,
             build_reasons,
             previous_date: None,
+            is_collection: false,
+        }
+    }
+
+    /// Returns a copy of this change, marked as a change to a collection.
+    #[must_use]
+    pub fn as_collection(self) -> Self {
+        Self {
+            is_collection: true,
+            ..self
         }
     }
 
@@ -137,7 +164,7 @@ impl ElementChange {
     }
 
     /// True if this change is to a document, and false if it is to an element
-    /// in a document.
+    /// in a document or to a collection.
     ///
     /// The materialized path of a document is its name and one separator. The
     /// path of each element below it has one or more additional separators.
@@ -145,6 +172,6 @@ impl ElementChange {
     /// a document to the *library*, but it adds a section to the *document*.
     #[must_use]
     pub fn is_document_root(&self) -> bool {
-        !self.doc_mpath.trim_end_matches('|').contains('|')
+        !self.is_collection && !self.doc_mpath.trim_end_matches('|').contains('|')
     }
 }

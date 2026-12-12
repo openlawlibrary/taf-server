@@ -19,6 +19,8 @@ const FONDS: &str = "test_org/law";
 const PUBLICATION: &str = "2024-06-01";
 const FEED_URL: &str = "/test/rss/feed";
 const FEED_MPATH: &str = "Test Feed|";
+const COLLECTION_URL: &str = "/test/rss/shelf";
+const COLLECTION_MPATH: &str = "test_org/law-rdf|test/rss/shelf|";
 
 /// Adds a codified date as a version of the test publication.
 async fn insert_version(db: &DatabaseConnection, date: &str) {
@@ -108,6 +110,30 @@ async fn insert_build_reason(db: &DatabaseConnection, date: &str, mpath: &str, r
         .unwrap();
 }
 
+/// Register a collection of the library, at the url it is served from.
+async fn insert_library(db: &DatabaseConnection, mpath: &str, url: &str) {
+    sqlx::query("INSERT OR IGNORE INTO library (mpath, url, fonds) VALUES (?, ?, ?)")
+        .bind(mpath)
+        .bind(url)
+        .bind(FONDS)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+/// Record one change to one collection, in one version.
+async fn insert_library_change(db: &DatabaseConnection, date: &str, mpath: &str, status: i64) {
+    sqlx::query(
+        "INSERT OR IGNORE INTO library_change (publication_version_id, status, library_mpath) VALUES (?, ?, ?)",
+    )
+    .bind(format!("pv-{date}"))
+    .bind(status.to_string())
+    .bind(mpath)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
 /// An archive with one publication in its database. The publication holds
 /// two versions of a document at `/test/rss/feed` and two of its sections. It
 /// also holds a different document at `/test/rss/feedback`. The path of that
@@ -186,6 +212,14 @@ async fn initialize_feed_archive() -> TempDir {
         "Section 1-102. Scope",
     )
     .await;
+
+    // A collection with no document under it at all. Its history lives in
+    // `library_change`, which is the only place the feed can find it.
+    insert_library(&db, COLLECTION_MPATH, COLLECTION_URL).await;
+    insert_library_change(&db, "2024-03-15", COLLECTION_MPATH, 0).await;
+    insert_library_change(&db, "2024-06-01", COLLECTION_MPATH, 2).await;
+    insert_title(&db, "2024-03-15", COLLECTION_URL, "Shelf of Things").await;
+    insert_title(&db, "2024-06-01", COLLECTION_URL, "Shelf of Things").await;
 
     // A sibling path that starts with the same characters, but is not under it.
     insert_change(&db, "2024-06-01", "Feedback|", 0, None).await;
@@ -476,5 +510,39 @@ async fn test_feed_of_the_fonds_root_covers_every_path() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("<title>Changes</title>"), "{body}");
     assert!(body.contains("New: Feedback Form"), "{body}");
-    assert_eq!(body.matches("<item>").count(), 7, "{body}");
+    // Six document changes, the sibling, and the two changes to the
+    // collection that holds no document.
+    assert_eq!(body.matches("<item>").count(), 9, "{body}");
+}
+
+#[actix_web::test]
+async fn test_feed_of_a_collection_with_no_documents_reports_its_changes() {
+    let archive_path = initialize_feed_archive().await;
+
+    let (status, _, body) = get_feed(archive_path.path(), "/test/rss/shelf.rss").await;
+
+    // Without `library_change` this path answers 404, and a reader is told
+    // the archive holds nothing for it.
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        titles(&body),
+        vec![
+            "test/rss/shelf — Changes",
+            "Updated collection: Shelf of Things",
+            "New collection: Shelf of Things",
+        ],
+        "{body}"
+    );
+    assert!(body.contains("<p>Added on March 15, 2024.</p>"), "{body}");
+    assert!(
+        body.contains("<link>http://localhost:8080/_date/2024-06-01/test/rss/shelf</link>"),
+        "{body}"
+    );
+    // The collection changed before, so the newer item compares against it.
+    assert!(
+        body.contains(
+            "<a href=\"http://localhost:8080/_compare/2024-03-15/2024-06-01/test/rss/shelf\">See what changed</a> since March 15, 2024."
+        ),
+        "{body}"
+    );
 }
