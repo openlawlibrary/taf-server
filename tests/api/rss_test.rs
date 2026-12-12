@@ -462,7 +462,7 @@ async fn test_feed_links_a_change_to_a_compare_against_that_elements_previous_ch
         "{body}"
     );
     assert!(
-        body.contains("New in the version of June 01, 2024."),
+        body.contains("Added to this document in the version of June 01, 2024."),
         "{body}"
     );
 }

@@ -76,37 +76,44 @@ const fn category_for(status: i64) -> &'static str {
 /// The words for the statuses of one element, for a document or for a section
 /// in a document.
 ///
-/// The library adds a document to the *library*, but it adds a section to the
-/// *document*. The same status needs different words for each of them. If an
-/// element is added and effective in one version, the item reports one event,
-/// because one event happened.
+/// `Element added` means one thing for a document and another for a section.
+/// A document becomes part of the archive on that date, and the archive can
+/// hold a document that a person made many years earlier. A section becomes
+/// part of its document in that version. The same status needs different
+/// words for each of them.
+///
+/// If an element is added and effective in one version, the item reports one
+/// event, because one event happened.
 fn phrasing_for(change: &ElementChange, display_date: &str) -> Phrasing {
     let has = |wanted: &Status| change.statuses.contains(&wanted.to_int());
     let added = has(&Status::ElementAdded);
     let effective = has(&Status::ElementEffective);
     let removed = has(&Status::ElementRemoved);
-    let root = change.is_document_root();
 
     if change.is_collection {
         return collection_phrasing(added, removed, effective, display_date);
     }
 
+    let root = change.is_document_root();
+
     let (title_prefix, happened) = if added && effective {
         (
             "New",
             if root {
-                format!("Added to this library on {display_date}, in effect from the same date.")
+                format!("This document was added on {display_date}, in effect from the same date.")
             } else {
-                format!("New in the version of {display_date}, in effect from the same date.")
+                format!(
+                    "Added to this document in the version of {display_date}, in effect from the same date."
+                )
             },
         )
     } else if added {
         (
             "New",
             if root {
-                format!("Added to this library on {display_date}.")
+                format!("This document was added on {display_date}.")
             } else {
-                format!("New in the version of {display_date}.")
+                format!("Added to this document in the version of {display_date}.")
             },
         )
     } else if removed {
@@ -473,7 +480,9 @@ mod tests {
         assert_eq!(item.title(), Some("New: Resolution No. 026-18 — Tax"));
         assert_eq!(
             item.description(),
-            Some("<p>Added to this library on January 28, 2021, in effect from the same date.</p>")
+            Some(
+                "<p>This document was added on January 28, 2021, in effect from the same date.</p>"
+            )
         );
         assert_eq!(categories_of(&change), vec!["added", "effective"]);
     }
@@ -567,16 +576,16 @@ mod tests {
     }
 
     #[test]
-    fn a_document_is_added_to_the_library_and_a_section_to_the_version() {
+    fn what_added_means_differs_for_a_document_and_a_section() {
         let document_item = description_of(&document(vec![0], vec![]));
         let section_item = description_of(&section(vec![0], Some("Section 1-101")));
 
         assert!(
-            document_item.contains("Added to this library on January 28, 2021."),
+            document_item.contains("This document was added on January 28, 2021."),
             "{document_item}"
         );
         assert!(
-            section_item.contains("New in the version of March 15, 2024."),
+            section_item.contains("Added to this document in the version of March 15, 2024."),
             "{section_item}"
         );
     }
@@ -840,7 +849,7 @@ mod tests {
 
         assert!(!change.is_document_root(), "{change:?}");
         assert!(
-            !description_of(&change).contains("Added to this library"),
+            !description_of(&change).contains("This document was added"),
             "{change:?}"
         );
     }
