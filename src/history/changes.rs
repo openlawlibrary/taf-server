@@ -10,6 +10,7 @@
 use super::rdf::graph::Bag;
 use crate::db::models::changed_library_document::{self, ChangedLibraryDocument};
 use crate::db::models::data_repo_commits::{self, DataRepoCommits};
+use crate::db::models::document_build_reason::{self, DocumentBuildReason};
 use crate::db::models::document_change::{self, DocumentChange};
 use crate::db::models::document_element::DocumentElement;
 use crate::db::models::element_title::{self, ElementTitle};
@@ -460,6 +461,29 @@ async fn load_delta_for_publication(
     Ok(())
 }
 
+/// Records `codified_date` as a version of `publication`, and returns the id
+/// that the rows of the version use.
+///
+/// The id is the hash that the ingest makes from this publication and this
+/// date. A second call for a date that the database already holds changes
+/// nothing, and returns the same id.
+async fn record_publication_version(
+    tx: &mut DatabaseTransaction,
+    publication: &Publication,
+    codified_date: &str,
+) -> anyhow::Result<String> {
+    version::TxManager::create(tx, codified_date).await?;
+    let pub_version_hash = md5::compute(format!(
+        "{}{}{}",
+        publication.name.clone(),
+        codified_date,
+        publication.fonds
+    ));
+    publication_version::TxManager::create(tx, &pub_version_hash, &publication.id, codified_date)
+        .await?;
+    Ok(pub_version_hash)
+}
+
 /// Insert document changes into the database
 async fn insert_document_changes(
     tx: &mut DatabaseTransaction,
@@ -471,6 +495,7 @@ async fn insert_document_changes(
     let mut document_elements_bulk: Vec<DocumentElement> = vec![];
     let mut document_changes_bulk: Vec<DocumentChange> = vec![];
     let mut element_titles_bulk: Vec<ElementTitle> = vec![];
+    let mut document_build_reasons_bulk: Vec<DocumentBuildReason> = vec![];
     for version in pub_document_versions {
         let codified_date =
             pub_graph.literal_from_triple_matching(Some(version), Some(oll::codifiedDate), None)?;
@@ -481,23 +506,17 @@ async fn insert_document_changes(
                 continue;
             }
         }
-        version::TxManager::create(tx, &codified_date).await?;
-        let pub_version_hash = md5::compute(format!(
-            "{}{}{}",
-            publication.name.clone(),
-            codified_date,
-            publication.fonds
-        ));
-        publication_version::TxManager::create(
-            tx,
-            &pub_version_hash,
-            &publication.id,
-            &codified_date,
-        )
-        .await?;
+        let pub_version_hash = record_publication_version(tx, publication, &codified_date).await?;
         let doc_id =
             pub_graph.literal_from_triple_matching(Some(version), Some(oll::docId), None)?;
         document::TxManager::create(tx, &doc_id).await?;
+        // `oll:buildReason` says why this version date exists for this document:
+        // `created` for the date the document was created, `effective` for the date
+        // it took legal effect. It is multi-valued - a document created on the day it
+        // takes effect carries both - and absent for codified `code` documents and
+        // for documents imported from before the library's first publication.
+        let (build_reasons, version_mpath) =
+            build_reasons_for_version(pub_graph, version, &codified_date)?;
         let Ok(changes_uri) =
             pub_graph.iri_from_triple_matching(Some(version), Some(oll::hasChanges), None)
         else {
@@ -525,6 +544,18 @@ async fn insert_document_changes(
                 doc_id.clone(),
                 publication.fonds.clone(),
             ));
+            // Record the reasons against the document's root element, which is always
+            // one of its own changes, so the rows can never reference a `doc_mpath`
+            // that `document_elements_bulk` does not also insert.
+            if version_mpath.as_ref() == Some(&doc_mpath) {
+                for reason in &build_reasons {
+                    document_build_reasons_bulk.push(DocumentBuildReason::new(
+                        pub_version_hash.clone(),
+                        doc_mpath.clone(),
+                        reason.clone(),
+                    ));
+                }
+            }
             let reason = pub_graph
                 .literal_from_triple_matching(Some(change), Some(oll::reason), None)
                 .ok();
@@ -554,7 +585,42 @@ async fn insert_document_changes(
     document_element::TxManager::insert_bulk(tx, document_elements_bulk).await?;
     document_change::TxManager::insert_bulk(tx, document_changes_bulk).await?;
     element_title::TxManager::insert_bulk(tx, element_titles_bulk).await?;
+    document_build_reason::TxManager::insert_bulk(tx, document_build_reasons_bulk).await?;
     Ok(())
+}
+
+/// Reads the `oll:buildReason` values of a document version, with the
+/// materialized path of the document that has them.
+///
+/// `oll:buildReason` tells why the document has a version on this date. The
+/// value `created` is the date on which the library made the document. The
+/// value `effective` is the date on which the document became legally
+/// effective. A version can have the two values, or no value. A codified
+/// `code` document has no value. A document from before the first publication
+/// of a library also has no value.
+///
+/// # Errors
+/// Errors if the graph holds a build reason that is not an RDF literal. A
+/// graph with no such property is correct and gives an empty list. An error
+/// here means that the graph is bad. The ingest is incremental and
+/// reads a date one time only. A default value in place of an error removes
+/// the reason for all time, and reports nothing.
+fn build_reasons_for_version<'graph>(
+    pub_graph: &'graph FondsGraph,
+    version: FondsTerm<'graph>,
+    codified_date: &str,
+) -> anyhow::Result<(Vec<String>, Option<String>)> {
+    let build_reasons =
+        pub_graph.all_literals_from_triple_matching(Some(version), Some(oll::buildReason), None)?;
+    let version_mpath = pub_graph
+        .literal_from_triple_matching(Some(version), Some(oll::documentMaterializedPath), None)
+        .ok();
+    if !build_reasons.is_empty() && version_mpath.is_none() {
+        tracing::warn!(
+            "Document version at {codified_date} declares a build reason but no oll:documentMaterializedPath; its build reasons will not be recorded"
+        );
+    }
+    Ok((build_reasons, version_mpath))
 }
 
 /// Insert library changes into the database
