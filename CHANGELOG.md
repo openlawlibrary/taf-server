@@ -14,13 +14,11 @@ and this project adheres to a _modified_ form of _[Semantic Versioning][semver]_
   new `element_title` table, read from `dcterms:title` in the RDF repository. Keyed by
   publication version and url, so a title can be resolved as of any point in the archive's
   history rather than only its current value ([#151])
-- Serve the changes recorded under any path as an RSS 2.0 feed. Append `.rss` to a path to
-  get every change to it and to the paths below it in the current publication, newest
-  version first, in pages linked by RFC 5005 `atom:link` relations. One item is one element
-  in one version, and links to that version and to the comparison against its previous one.
-  Collections are reported beside documents, from `library_change`, and a new
-  `document_build_reason` table records `oll:buildReason` so an item can say whether a
-  version date is the date the document was created ([#152])
+- Serve the changes under any path as an RSS 2.0 feed: append `.rss` to a path for every
+  change to it and to the paths below it, newest version first, in pages linked by RFC 5005
+  `atom:link` relations. Ingest now records `oll:buildReason` in a new
+  `document_build_reason` table; an existing database needs `update --force` to record it
+  for the versions an earlier ingest took. ([#152])
 
 ### Changed
 

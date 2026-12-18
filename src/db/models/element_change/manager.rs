@@ -1,29 +1,24 @@
 //! Manager for the read-only view of the element changes.
 use async_trait::async_trait;
 
-use super::ElementChange;
+use super::{ChangeCounts, ElementChange};
 use crate::db::{DatabaseConnection, DatabaseKind};
 use sqlx::QueryBuilder;
 use std::collections::BTreeMap;
 
-/// The character between the build reasons of one change.
-///
-/// This is the Unit Separator. The RDF of the library records a build reason
-/// as a simple token, and a token cannot contain this character.
+/// The character between the build reasons of one change. The Unit
+/// Separator, which a build reason, an RDF token, cannot contain.
 const BUILD_REASON_SEPARATOR: char = '\u{1f}';
 
-/// The number of changes recorded at one URL and below it.
-///
-/// This query counts the same rows that [`FIND_CHANGES_UNDER_URL`] returns.
-/// The two read the same two streams and group them the same way, because
-/// `sqlx` takes a statement that the program did not build at run time.
-/// Change one, and change the other with it.
+/// The number of changes at one URL and below it, and how many of them are
+/// in the newest version. Counts the rows [`FIND_CHANGES_UNDER_URL`] returns
+/// and filters them the same way: change one, and change the other with it.
 ///
 /// `$1` is the publication id. `$2` is the fonds. `$3` is the requested URL.
 /// `$4` to `$7` are the two half-open ranges of the URLs below it.
 const COUNT_CHANGES_UNDER_URL: &str = "
-    SELECT COUNT(*) FROM (
-    SELECT dc.publication_version_id AS pvid, dc.doc_mpath AS mpath
+    WITH changes AS (
+    SELECT pv.version AS codified_date, dc.doc_mpath AS mpath
     FROM document_change dc
     JOIN publication_has_publication_versions phpv
         ON dc.publication_version_id = phpv.publication_version_id
@@ -38,7 +33,7 @@ const COUNT_CHANGES_UNDER_URL: &str = "
              OR (de.url >= $6 AND de.url < $7))
     GROUP BY dc.publication_version_id, dc.doc_mpath
     UNION ALL
-    SELECT lc.publication_version_id AS pvid, lc.library_mpath AS mpath
+    SELECT pv.version AS codified_date, lc.library_mpath AS mpath
     FROM library_change lc
     JOIN publication_has_publication_versions phpv
         ON lc.publication_version_id = phpv.publication_version_id
@@ -51,37 +46,62 @@ const COUNT_CHANGES_UNDER_URL: &str = "
         AND (lib.url = $3
              OR (lib.url >= $4 AND lib.url < $5)
              OR (lib.url >= $6 AND lib.url < $7))
+        AND (CAST(lc.status AS INTEGER) = 0 OR NOT EXISTS (
+            SELECT 1
+            FROM changed_library_document cld
+            JOIN document_change dc2
+                ON dc2.id = cld.document_change_id
+            WHERE cld.library_mpath = lc.library_mpath
+                AND dc2.publication_version_id = lc.publication_version_id
+        ))
     GROUP BY lc.publication_version_id, lc.library_mpath
+    )
+    SELECT COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN codified_date =
+               (SELECT MAX(codified_date) FROM changes) THEN 1 ELSE 0 END), 0) AS newest
+    FROM changes
+";
+
+/// Whether the archive holds an element or a collection at one URL or below
+/// it, in any publication.
+///
+/// `$1` is the fonds. `$2` is the requested URL. `$3` to `$6` are the two
+/// half-open ranges of the URLs below it.
+const EXISTS_UNDER_URL: &str = "
+    SELECT EXISTS (
+        SELECT 1 FROM document_element de
+        WHERE de.fonds = $1
+            AND (de.url = $2
+                 OR (de.url >= $3 AND de.url < $4)
+                 OR (de.url >= $5 AND de.url < $6))
+        UNION ALL
+        SELECT 1 FROM library lib
+        WHERE lib.fonds = $1
+            AND (lib.url = $2
+                 OR (lib.url >= $3 AND lib.url < $4)
+                 OR (lib.url >= $5 AND lib.url < $6))
+        LIMIT 1
     )
 ";
 
-/// One page of the changes recorded at one URL and below it. The newest
-/// version is first, then the order is by URL, then by materialized path.
+/// One page of the changes recorded at one URL and below it, newest version
+/// first, then by URL, then by materialized path. `is_collection` tells the
+/// two streams apart.
 ///
-/// The query reads the two streams of change that a library records and puts
-/// them in one order. `document_change` holds what happened to the elements
-/// of a document. `library_change` holds what happened to a collection, which
-/// is a folder of the archive with a url of its own. The column
-/// `is_collection` tells the two apart.
+/// The last sort key fixes the order of two elements that share a URL, so a
+/// row cannot move between pages across requests.
 ///
-/// The last sort key separates two elements that have one URL. Without it,
-/// such a pair has no fixed order. A row can then move to a different page
-/// between two requests.
+/// Each stream is grouped by element and version, so an element added and
+/// made effective on one date is one row with two statuses. `MAX` takes the
+/// note, which every row of a group shares, and `group_concat` joins the
+/// build reasons for the code below to divide again.
 ///
-/// The query groups the rows of each stream by element and by version. An
-/// element can be added and become legally effective on one date. It is then
-/// one row with two statuses. Two rows show the reader two events. The
-/// primary key of each stream already makes the statuses of one group
-/// different from each other.
+/// A collection row that only repeats a document below it is dropped:
+/// `changed_library_document` links the two. A row that adds the collection
+/// stays, because no document below it reports that.
 ///
-/// The note of the library is the same in each row of a group. The note
-/// belongs to the element, and not to the status. `MAX` takes the one value
-/// that the rows share. A document can have more than one build reason, and
-/// the query joins the reasons into one value. The code that follows divides
-/// them again. A collection has neither a note nor a build reason.
-///
-/// `$1` to `$7` are as in [`COUNT_CHANGES_UNDER_URL`]. `$8` is the limit and
-/// `$9` the offset.
+/// `$1` to `$7` are as in [`COUNT_CHANGES_UNDER_URL`]. `$8` is the
+/// limit and `$9` the offset.
 const FIND_CHANGES_UNDER_URL: &str = "
     SELECT codified_date, doc_mpath, url, title, statuses, change_reason,
            build_reasons, is_collection
@@ -139,6 +159,14 @@ const FIND_CHANGES_UNDER_URL: &str = "
         AND (lib.url = $3
              OR (lib.url >= $4 AND lib.url < $5)
              OR (lib.url >= $6 AND lib.url < $7))
+        AND (CAST(lc.status AS INTEGER) = 0 OR NOT EXISTS (
+            SELECT 1
+            FROM changed_library_document cld
+            JOIN document_change dc2
+                ON dc2.id = cld.document_change_id
+            WHERE cld.library_mpath = lc.library_mpath
+                AND dc2.publication_version_id = lc.publication_version_id
+        ))
     GROUP BY lc.publication_version_id, lc.library_mpath
     )
     ORDER BY codified_date DESC, url ASC, doc_mpath ASC
@@ -147,36 +175,25 @@ const FIND_CHANGES_UNDER_URL: &str = "
 
 /// The URL ranges that hold all the elements below one URL.
 ///
-/// A library gives an address to the parts of a document in two forms, and
-/// each archive contains the two forms. A part can have its own path, for
-/// example `/code/23.24.020`. A part can also be a fragment of the document
-/// that contains it, for example `/charter#IV`. A feed for a path covers the
-/// two forms, and each form has its own half-open range.
+/// A part of a document has either its own path (`/code/23.24.020`) or a
+/// fragment of the document that holds it (`/charter#IV`). A feed covers
+/// both, so each form has its own half-open range.
 struct DescendantBounds {
-    /// The first URL of the `{url}#...` range. This range holds the elements
-    /// in the document.
+    /// The first URL of the `{url}#...` range: elements in the document.
     fragment_start: String,
-    /// The URL after the last URL of that range.
+    /// The URL after the last of that range.
     fragment_end: String,
-    /// The first URL of the `{url}/...` range. This range holds the paths
-    /// below the document.
+    /// The first URL of the `{url}/...` range: paths below the document.
     segment_start: String,
-    /// The URL after the last URL of that range.
+    /// The URL after the last of that range.
     segment_end: String,
 }
 
 /// The two half-open ranges of the URLs below `url`.
 ///
-/// `SQLite` compares text by bytes. The byte after `#` is `$`, and the byte
-/// after `/` is `0`. Each URL that starts with `{url}#` is at or after
-/// `{url}#` and before `{url}$`. Each URL that starts with `{url}/` is at or
-/// after `{url}/` and before `{url}0`.
-///
-/// These two ranges are better than a `LIKE` prefix for three reasons. The
-/// database does not read a `%` or a `_` in a URL as a wildcard. The
-/// comparison can use an index on `document_element(url)`. One range from `#`
-/// to `0` also holds a path such as `/code-of-conduct`, but two ranges do
-/// not.
+/// `SQLite` compares text by bytes, and the byte after `#` is `$`, after `/`
+/// is `0`. Better than a `LIKE` prefix: no `%` or `_` in a URL is read as a
+/// wildcard, and one range from `#` to `0` would hold `/code-of-conduct`.
 fn descendant_url_bounds(url: &str) -> DescendantBounds {
     let trimmed = url.trim_end_matches('/');
     DescendantBounds {
@@ -187,8 +204,7 @@ fn descendant_url_bounds(url: &str) -> DescendantBounds {
     }
 }
 
-/// One row of the query for the changes below a URL. The build reasons of
-/// this row are still joined into one value.
+/// One row of the query, with its build reasons still joined into one.
 #[derive(sqlx::FromRow)]
 struct ElementChangeRow {
     /// The codified date of the version of the change.
@@ -199,23 +215,16 @@ struct ElementChangeRow {
     url: String,
     /// The title of the element in this version, if the library recorded one.
     title: Option<String>,
-    /// Each status recorded for the element in this version.
-    /// `group_concat` puts a comma between the statuses. A status can occur
-    /// more than one time, because another joined table can multiply the
-    /// rows.
-    ///
-    /// The value is `None` only if each status in the group is NULL. The
-    /// column permits NULL, but the ingest never writes it. Such a row
-    /// becomes a change of unknown type, and the page does not fail.
+    /// Each status in this version, comma-separated by `group_concat`, and
+    /// repeated where a joined table multiplies the rows. `None` only if
+    /// every status in the group is NULL, which the ingest never writes.
     statuses: Option<String>,
     /// The reason recorded for the change, if there is one.
     change_reason: Option<String>,
-    /// The build reasons of the document for this version, with
-    /// [`BUILD_REASON_SEPARATOR`] between them. The value is `None` if the
-    /// document has no build reason.
+    /// The document's build reasons for this version, separated by
+    /// [`BUILD_REASON_SEPARATOR`]. `None` if it has none.
     build_reasons: Option<String>,
-    /// 1 if the row comes from `library_change`, and 0 if it comes from
-    /// `document_change`.
+    /// 1 from `library_change`, 0 from `document_change`.
     is_collection: i64,
 }
 
@@ -253,22 +262,19 @@ impl From<ElementChangeRow> for ElementChange {
 
 #[async_trait]
 impl super::Manager for DatabaseConnection {
-    /// The number of changes recorded for `url` and for each path below it.
-    ///
     /// # Errors
-    /// Errors if the connection to the database fails, or if the count is too
-    /// large for a `usize`.
+    /// Errors if the connection fails, or a count exceeds a `usize`.
     async fn count_changes_under_url(
         &self,
         url: &str,
         fonds: &str,
         publication_id: &str,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<ChangeCounts> {
         let bounds = descendant_url_bounds(url);
-        let total = match self.kind {
+        let row = match self.kind {
             DatabaseKind::Sqlite => {
                 let mut connection = self.pool.acquire().await?;
-                sqlx::query_as::<_, (i64,)>(COUNT_CHANGES_UNDER_URL)
+                sqlx::query_as::<_, (i64, i64)>(COUNT_CHANGES_UNDER_URL)
                     .bind(publication_id)
                     .bind(fonds)
                     .bind(url)
@@ -280,14 +286,38 @@ impl super::Manager for DatabaseConnection {
                     .await?
             }
         };
-        Ok(usize::try_from(total.0)?)
+        Ok(ChangeCounts {
+            total: usize::try_from(row.0)?,
+            newest_version: usize::try_from(row.1)?,
+        })
     }
 
-    /// One page of the changes recorded for `url` and for each path below it.
+    /// Whether the archive holds anything at `url` or below it.
     ///
-    /// The query groups the rows by version and by element. A document with
-    /// more than one build reason gives one row for each recorded change.
-    /// That row holds all its reasons in one column.
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn url_exists(&self, url: &str, fonds: &str) -> anyhow::Result<bool> {
+        let bounds = descendant_url_bounds(url);
+        let found = match self.kind {
+            DatabaseKind::Sqlite => {
+                let mut connection = self.pool.acquire().await?;
+                sqlx::query_as::<_, (i64,)>(EXISTS_UNDER_URL)
+                    .bind(fonds)
+                    .bind(url)
+                    .bind(bounds.fragment_start)
+                    .bind(bounds.fragment_end)
+                    .bind(bounds.segment_start)
+                    .bind(bounds.segment_end)
+                    .fetch_one(&mut *connection)
+                    .await?
+            }
+        };
+        Ok(found.0 != 0)
+    }
+
+    /// One page of the changes recorded for `url` and for each path below
+    /// it, grouped by version and element, with each document's build
+    /// reasons in one column.
     ///
     /// # Errors
     /// Errors if the connection to the database fails, or if `limit` or
@@ -357,19 +387,12 @@ const COLLECTION_CHANGE_DATES: &str = "
             ON phpv.publication_version_id = pv.id
         WHERE phpv.publication_id = ";
 
-/// Each codified date on which an element of `changes` changed. The dates are
-/// in increasing order and hold no repeated value. The materialized path is
-/// the key.
+/// Each codified date on which an element of `changes` changed, sorted and
+/// deduplicated, keyed by materialized path. The two streams live in
+/// different tables but share one map, because their paths never collide.
 ///
-/// The two streams are read one after the other, because a collection and a
-/// document element keep their changes in different tables. One map holds
-/// both: a document path starts with the title of its document, and a
-/// collection path with the name of the RDF repository, so the two kinds
-/// never collide.
-///
-/// These are second queries, and not subqueries in the query for the page.
-/// The page holds a limited number of elements, so each stays one small
-/// indexed read, also when there are many elements below the requested URL.
+/// Separate queries rather than subqueries of the page query: the page holds
+/// few elements, so each stays one small indexed read.
 async fn change_dates_for(
     db: &DatabaseConnection,
     changes: &[ElementChange],
