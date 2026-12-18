@@ -45,6 +45,7 @@ sqlx = { version = "0.9", features = [
 ] }
 sophia = { version = "0.10", features = ["xml"] }
 url = "2"
+rss = { version = "2.1.2", default-features = false }
 
 [dev-dependencies]
 criterion = "0.8"

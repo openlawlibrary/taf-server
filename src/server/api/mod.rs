@@ -4,6 +4,7 @@ pub mod date;
 pub mod doc_transform;
 pub mod internal;
 pub mod routes;
+pub mod rss;
 pub mod serve;
 pub mod state;
 pub mod utils;
