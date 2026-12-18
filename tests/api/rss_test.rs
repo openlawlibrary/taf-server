@@ -21,6 +21,11 @@ const FEED_URL: &str = "/test/rss/feed";
 const FEED_MPATH: &str = "Test Feed|";
 const COLLECTION_URL: &str = "/test/rss/shelf";
 const COLLECTION_MPATH: &str = "test_org/law-rdf|test/rss/shelf|";
+const DOCS_URL: &str = "/test/rss/docs";
+const DOCS_MPATH: &str = "test_org/law-rdf|test/rss/docs|";
+const MANUAL_URL: &str = "/test/rss/docs/manual";
+const MANUAL_MPATH: &str = "Docs Manual|";
+const QUIET_URL: &str = "/test/rss/quiet";
 
 /// Adds a codified date as a version of the test publication.
 async fn insert_version(db: &DatabaseConnection, date: &str) {
@@ -134,10 +139,27 @@ async fn insert_library_change(db: &DatabaseConnection, date: &str, mpath: &str,
     .unwrap();
 }
 
-/// An archive with one publication in its database. The publication holds
-/// two versions of a document at `/test/rss/feed` and two of its sections. It
-/// also holds a different document at `/test/rss/feedback`. The path of that
-/// document starts with the same characters.
+/// Record that a change to a document is why a collection changed.
+async fn insert_changed_library_document(
+    db: &DatabaseConnection,
+    date: &str,
+    library_mpath: &str,
+    doc_mpath: &str,
+    status: i64,
+) {
+    sqlx::query(
+        "INSERT OR IGNORE INTO changed_library_document (library_mpath, document_change_id) VALUES (?, ?)",
+    )
+    .bind(library_mpath)
+    .bind(format!("{date}|{doc_mpath}|{status}"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+/// An archive with one publication: two versions of a document at
+/// `/test/rss/feed` and two of its sections, plus `/test/rss/feedback`, whose
+/// path starts with the same characters.
 async fn initialize_feed_archive() -> TempDir {
     let archive_path =
         common::initialize_archive_without_bare(ArchiveType::Basic(Jurisdiction::Single)).unwrap();
@@ -221,6 +243,21 @@ async fn initialize_feed_archive() -> TempDir {
     insert_title(&db, "2024-03-15", COLLECTION_URL, "Shelf of Things").await;
     insert_title(&db, "2024-06-01", COLLECTION_URL, "Shelf of Things").await;
 
+    // A collection holding a document that changes in each version, with the
+    // collection recorded as changed because of it.
+    insert_library(&db, DOCS_MPATH, DOCS_URL).await;
+    insert_element(&db, MANUAL_MPATH, MANUAL_URL).await;
+    for (date, status) in [("2024-03-15", 0), ("2024-06-01", 2)] {
+        insert_change(&db, date, MANUAL_MPATH, status, None).await;
+        insert_library_change(&db, date, DOCS_MPATH, status).await;
+        insert_changed_library_document(&db, date, DOCS_MPATH, MANUAL_MPATH, status).await;
+        insert_title(&db, date, DOCS_URL, "Docs").await;
+        insert_title(&db, date, MANUAL_URL, "The Manual").await;
+    }
+
+    // A path the archive holds that no version of this publication changed.
+    insert_element(&db, "Quiet|", QUIET_URL).await;
+
     // A sibling path that starts with the same characters, but is not under it.
     insert_change(&db, "2024-06-01", "Feedback|", 0, None).await;
     insert_title(&db, "2024-06-01", "/test/rss/feedback", "Feedback Form").await;
@@ -230,6 +267,15 @@ async fn initialize_feed_archive() -> TempDir {
 
 /// Sends a request for `uri` to an app that uses `archive_path`.
 async fn get_feed(archive_path: &Path, uri: &str) -> (StatusCode, Option<String>, String) {
+    get_feed_with_headers(archive_path, uri, &[]).await
+}
+
+/// Sends a request for `uri`, with `headers` beside the usual `X-Fonds`.
+async fn get_feed_with_headers(
+    archive_path: &Path,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Option<String>, String) {
     let archive = Archive::parse(archive_path.to_path_buf(), archive_path, false).unwrap();
     let db = common::get_db(archive_path).await;
     let repos_with_redirects = db.repos_with_redirects().await.unwrap_or_default();
@@ -239,10 +285,13 @@ async fn get_feed(archive_path: &Path, uri: &str) -> (StatusCode, Option<String>
         repos_with_redirects: Arc::new(RwLock::new(repos_with_redirects)),
     };
     let app = test::init_service(app::init(&state).unwrap()).await;
-    let req = test::TestRequest::get()
+    let mut builder = test::TestRequest::get()
         .uri(uri)
-        .insert_header(("X-Fonds", FONDS))
-        .to_request();
+        .insert_header(("X-Fonds", FONDS));
+    for (name, value) in headers {
+        builder = builder.insert_header((*name, *value));
+    }
+    let req = builder.to_request();
     let resp = test::call_service(&app, req).await;
     let status = resp.status();
     let content_type = resp
@@ -354,12 +403,11 @@ async fn test_feed_of_a_section_covers_only_that_section() {
 }
 
 #[actix_web::test]
-async fn test_feed_pages_at_twenty_changes() {
+async fn test_feed_keeps_the_newest_version_whole_on_the_first_page() {
     let archive_path = initialize_feed_archive().await;
     let db = common::get_db(archive_path.path()).await;
-    // 6 changes under this path exist already (the seventh is the sibling the
-    // feed excludes); add 18 more, for 24 in total: a full page and a short
-    // one.
+    // 4 changes in the newer version and 2 in the older. 18 more make the
+    // newer version 22, which is more than a page.
     for index in 0..18 {
         let mpath = format!("Test Feed|2-{index:03}|");
         insert_element(&db, &mpath, &format!("/test/rss/feed/2-{index:03}")).await;
@@ -373,8 +421,19 @@ async fn test_feed_pages_at_twenty_changes() {
 
     assert_eq!(first_status, StatusCode::OK);
     assert_eq!(second_status, StatusCode::OK);
-    assert_eq!(first_page.matches("<item>").count(), 20, "{first_page}");
-    assert_eq!(second_page.matches("<item>").count(), 4, "{second_page}");
+    // The first page runs to the end of the newest version, not to the
+    // twentieth change.
+    assert_eq!(first_page.matches("<item>").count(), 22, "{first_page}");
+    assert_eq!(second_page.matches("<item>").count(), 2, "{second_page}");
+    // The division falls between the versions.
+    assert!(
+        !first_page.contains("<pubDate>Fri, 15 Mar 2024"),
+        "{first_page}"
+    );
+    assert!(
+        !second_page.contains("<pubDate>Sat, 1 Jun 2024"),
+        "{second_page}"
+    );
     assert!(
         first_page.contains(
             r#"<atom:link href="http://localhost:8080/test/rss/feed.rss?page=2" rel="next">"#
@@ -439,12 +498,82 @@ async fn test_feed_failures_say_nothing_about_why() {
 }
 
 #[actix_web::test]
-async fn test_feed_of_a_path_with_no_recorded_changes_is_not_found() {
+async fn test_feed_of_a_path_the_archive_does_not_hold_is_not_found() {
     let archive_path = initialize_feed_archive().await;
 
     let (status, _, _) = get_feed(archive_path.path(), "/test/rss/nothing-here.rss").await;
 
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[actix_web::test]
+async fn test_feed_of_a_path_that_has_not_changed_is_empty_and_not_missing() {
+    let archive_path = initialize_feed_archive().await;
+
+    let (status, content_type, body) = get_feed(archive_path.path(), "/test/rss/quiet.rss").await;
+
+    // Readers drop a feed that 404s. This path is in the archive, only quiet.
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        content_type.as_deref(),
+        Some("application/rss+xml; charset=utf-8")
+    );
+    assert!(
+        body.contains("<title>test/rss/quiet — Changes</title>"),
+        "{body}"
+    );
+    assert_eq!(body.matches("<item>").count(), 0, "{body}");
+}
+
+#[actix_web::test]
+async fn test_feed_leaves_out_a_collection_that_only_echoes_a_document_below_it() {
+    let archive_path = initialize_feed_archive().await;
+
+    let (status, _, body) = get_feed(archive_path.path(), "/test/rss/docs.rss").await;
+
+    assert_eq!(status, StatusCode::OK);
+    // The newer version changed the collection only because of the document
+    // in it. The older version added it, which no document can report.
+    assert_eq!(
+        titles(&body),
+        vec![
+            "test/rss/docs — Changes",
+            "Updated: The Manual",
+            "New collection: Docs",
+            "New: The Manual",
+        ],
+        "{body}"
+    );
+}
+
+#[actix_web::test]
+async fn test_feed_links_take_their_host_from_the_request() {
+    let archive_path = initialize_feed_archive().await;
+
+    // `Forwarded` is read before `X-Forwarded-Host` and `Host`, so a client
+    // that reaches the server directly decides where the links point. The
+    // reverse proxy in front of a deployment has to clear it.
+    let (status, _, body) = get_feed_with_headers(
+        archive_path.path(),
+        "/test/rss/feed.rss",
+        &[("Forwarded", "host=other.example;proto=javascript")],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("://other.example/"), "{body}");
+    // Whatever the host, the scheme is never one a reader would run.
+    assert!(!body.contains("javascript"), "{body}");
+}
+
+#[actix_web::test]
+async fn test_feed_rejects_a_page_that_is_not_a_number() {
+    let archive_path = initialize_feed_archive().await;
+
+    let (status, _, body) = get_feed(archive_path.path(), "/test/rss/feed.rss?page=x").await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, "Feed unavailable.");
 }
 
 #[actix_web::test]
@@ -510,9 +639,10 @@ async fn test_feed_of_the_fonds_root_covers_every_path() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("<title>Changes</title>"), "{body}");
     assert!(body.contains("New: Feedback Form"), "{body}");
-    // Six document changes, the sibling, and the two changes to the
-    // collection that holds no document.
-    assert_eq!(body.matches("<item>").count(), 9, "{body}");
+    // Six document changes, the sibling, the two changes to the collection
+    // that holds no document, the two changes to the document in the other
+    // collection, and the one change of that collection the feed keeps.
+    assert_eq!(body.matches("<item>").count(), 12, "{body}");
 }
 
 #[actix_web::test]

@@ -10,12 +10,8 @@ use super::url;
 /// The XML namespace URI of the Atom elements that hold the page links.
 const ATOM_NAMESPACE: &str = "http://www.w3.org/2005/Atom";
 
-/// Makes the RSS channel for one page of the changes recorded at `path` and
-/// below it.
-///
-/// `changes` is the page. The database put the changes in order, newest
-/// version first. `page` and `total_pages` set only the page links of the
-/// channel.
+/// The RSS channel for one page of the changes at `path` and below it, in
+/// the order the database gave. `page` and `total_pages` set only the links.
 #[must_use]
 pub fn build(
     base_url: &str,
@@ -39,10 +35,7 @@ pub fn build(
     channel
 }
 
-/// Makes the title of the channel for a path.
-///
-/// `trimmed_path` is empty for the root of the fonds, for example for a
-/// request for `/.rss`.
+/// The title of the channel. `trimmed_path` is empty for the fonds root.
 fn channel_title(trimmed_path: &str) -> String {
     if trimmed_path.is_empty() {
         "Changes".to_owned()
@@ -51,10 +44,7 @@ fn channel_title(trimmed_path: &str) -> String {
     }
 }
 
-/// Makes the description of the channel.
-///
-/// The description gives the paths that the feed covers: the requested path
-/// and each path below it.
+/// The description, naming the paths the feed covers.
 fn channel_description(trimmed_path: &str) -> String {
     if trimmed_path.is_empty() {
         "Changes to this library and every path under it.".to_owned()
@@ -63,11 +53,8 @@ fn channel_description(trimmed_path: &str) -> String {
     }
 }
 
-/// Adds the Atom links `self`, `previous` and `next` to `channel`.
-///
-/// RFC 5005 defines these links for RSS and Atom feeds that have pages. A
-/// client reads all the recorded history from them, and calculates no page
-/// number.
+/// Adds the RFC 5005 `self`, `previous` and `next` links, so a client reads
+/// the whole history without calculating a page number.
 fn add_pagination_links(
     channel: &mut Channel,
     base_url: &str,
@@ -112,10 +99,8 @@ fn atom_link(rel: &str, href: String) -> Extension {
     extension
 }
 
-/// Makes the URL of one page of the `.rss` feed of a path.
-///
-/// The URL of page 1 has no query string. The usual feed URL, with no
-/// parameters, is the first page.
+/// The URL of one page. Page 1 has no query string, so the plain feed URL is
+/// the first page.
 fn feed_page_url(base_url: &str, trimmed_path: &str, page: usize) -> String {
     let feed_url = url::join(base_url, &[&format!("{trimmed_path}.rss")]);
     if page > 1 {
@@ -130,6 +115,7 @@ fn feed_page_url(base_url: &str, trimmed_path: &str, page: usize) -> String {
     clippy::indexing_slicing,
     clippy::inline_modules,
     clippy::non_ascii_literal,
+    clippy::unwrap_used,
     reason = "tests"
 )]
 mod tests {
@@ -232,6 +218,28 @@ mod tests {
             items[1].link(),
             Some("https://example.com/_date/2024-06-01/us/dc/council/code/1-101")
         );
+    }
+
+    #[test]
+    fn a_title_is_escaped_once_in_the_written_feed() {
+        let change = ElementChange::new(
+            "2024-06-01".to_owned(),
+            "Code|1-101|".to_owned(),
+            "/code/1-101".to_owned(),
+            Some("Smith & Co".to_owned()),
+            vec![2],
+            None,
+            vec![],
+        );
+
+        let channel = single_page("https://example.com", "/code", &[change]);
+        let xml = String::from_utf8(channel.write_to(Vec::new()).unwrap()).unwrap();
+
+        assert!(
+            xml.contains("<title>Updated: Smith &amp; Co</title>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("&amp;amp;"), "{xml}");
     }
 
     #[test]

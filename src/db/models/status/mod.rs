@@ -39,10 +39,8 @@ impl Status {
 
     /// Reads a status that [`Status::to_int`] stored as an integer.
     ///
-    /// Returns `None` for an integer that no status uses. Only a row from a
-    /// later version of the ingest can hold such an integer. The caller then
-    /// decides to remove the row or to describe it in general words. This
-    /// function gives no incorrect status.
+    /// `None` for an integer no status uses, which only a later ingest can
+    /// write, so the caller decides rather than being given a wrong status.
     #[must_use]
     pub const fn from_int(status: i64) -> Option<Self> {
         match status {

@@ -6,8 +6,7 @@ use sqlx::QueryBuilder;
 
 #[async_trait]
 impl super::TxManager for DatabaseTransaction {
-    /// Inserts a batch of document build reasons into the database. The
-    /// database ignores a row that it already holds.
+    /// Inserts a batch of build reasons, ignoring rows already held.
     ///
     /// # Errors
     /// Errors if the database cannot insert the document build reasons.

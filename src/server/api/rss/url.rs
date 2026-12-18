@@ -5,40 +5,30 @@
 use actix_web::HttpRequest;
 use url::Url;
 
-/// Makes an absolute URL from a path and from the scheme and the host of the
-/// request.
+/// The base URL the links are built on, with no trailing `/`.
 ///
-/// The scheme and the host come from the `Host` or `X-Forwarded-Host` header.
-/// The reverse proxy sets these headers, and it removes the values that a
-/// client sends. A server that runs with no such proxy gets the values of the
-/// client, and the links of its feeds point where the client says.
+/// The scheme and host come from the request. A reverse proxy must set them
+/// and clear what the client sent: `connection_info` reads `Forwarded` before
+/// `X-Forwarded-Host` and `Host`, so any of the three a client can reach
+/// decides where the links of a feed point.
 #[must_use]
-pub fn absolute(req: &HttpRequest, path: &str) -> String {
+pub fn base(req: &HttpRequest) -> String {
     let conn = req.connection_info();
-    // The scheme comes from `X-Forwarded-Proto` or `Forwarded`. A server that
-    // runs with no reverse proxy takes the scheme from the client, and the
-    // scheme goes into an `href`. `javascript:` in an `href` is a script in
-    // the reader's page.
+    // The scheme goes into an `href`, and the client can set it.
     let scheme = match conn.scheme() {
         "http" => "http",
         _ => "https",
     };
-    let absolute_path = if path.starts_with('/') {
-        path.to_owned()
-    } else {
-        format!("/{path}")
-    };
-    format!("{}://{}{}", scheme, conn.host(), absolute_path)
+    format!("{}://{}", scheme, conn.host())
+        .trim_end_matches('/')
+        .to_owned()
 }
 
-/// Makes a link to one element of a document, below `prefix`.
+/// A link to one element of a document, below `prefix`.
 ///
-/// A library gives an address to the parts of a document in two forms. A part
-/// can have its own path, for example `/code/23.24.020`. A part can also be a
-/// fragment of the document that contains it, for example `/charter#IV`. The
-/// `#` of the second form must stay a fragment. If this function encodes the
-/// `#`, the link asks the server for a document with the name `charter#IV`.
-/// The fragment opens the document and moves the reader to the part.
+/// A part of a document has its own path (`/code/23.24.020`) or is a fragment
+/// of the document that holds it (`/charter#IV`). That `#` must stay a
+/// fragment: encoded, it would ask for a document named `charter#IV`.
 #[must_use]
 pub fn element_link(base_url: &str, prefix: &[&str], element_url: &str) -> String {
     let trimmed = element_url.trim_start_matches('/');
@@ -61,16 +51,11 @@ pub fn element_link(base_url: &str, prefix: &[&str], element_url: &str) -> Strin
     )
 }
 
-/// Joins `base_url` and `segments`, and encodes each path segment.
+/// Joins `base_url` and `segments`, encoding each part between `/`
+/// separately, so `#`, `?` and space are read as data and not URL syntax.
 ///
-/// An entry in `segments` can contain parts that a `/` divides, for example a
-/// document path. This function encodes each part and adds it alone. A feed
-/// reader or a browser then reads the characters `#`, `?` and space as data.
-/// It does not read them as URL syntax.
-///
-/// If `base_url` is not an absolute URL with a path, this function gives
-/// `{base_url}/{segments}`. It puts a `/` between the segments and encodes
-/// nothing.
+/// If `base_url` is not an absolute URL with a path, gives
+/// `{base_url}/{segments}` and encodes nothing.
 #[must_use]
 pub fn join(base_url: &str, segments: &[&str]) -> String {
     let fallback = || {
@@ -94,7 +79,17 @@ pub fn join(base_url: &str, segments: &[&str]) -> String {
 #[cfg(test)]
 #[expect(clippy::inline_modules, reason = "tests")]
 mod tests {
-    use super::{element_link, join};
+    use super::{base, element_link, join};
+    use actix_web::test::TestRequest;
+
+    #[test]
+    fn a_scheme_the_request_gives_that_is_not_http_becomes_https() {
+        let req = TestRequest::default()
+            .insert_header(("Forwarded", "host=law.example.gov;proto=javascript"))
+            .to_http_request();
+
+        assert_eq!(base(&req), "https://law.example.gov");
+    }
 
     #[test]
     fn join_url_pushes_each_part_of_a_path_as_its_own_segment() {
@@ -125,7 +120,6 @@ mod tests {
 
     #[test]
     fn element_link_keeps_a_fragment_a_fragment() {
-        // 1,961 elements in the dev archive are addressed this way.
         let link = element_link(
             "https://example.com",
             &["_date", "2021-01-28"],

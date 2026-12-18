@@ -1,28 +1,17 @@
 //! One recorded change to one element, as one RSS item.
 //!
-//! The library records three different things, and an item keeps them apart:
+//! The library records three things, and an item keeps them apart:
 //!
-//! - `oll:status` tells what happened to the element in *this publication*.
-//!   `Element added` on a document means that the document is new to the
-//!   library. It does not mean that a person wrote the document now. The
-//!   archive holds resolutions that are decades older than the date on which
-//!   the library added them.
-//! - `oll:reason` is the note of the library about the element. The note and
-//!   the status can disagree. The library can add a regulation in a version
-//!   and record the note "Repealed". The item gives the note a label, and
-//!   keeps it out of the sentence about the status.
-//! - `oll:buildReason` tells why the document has a version on this date.
-//!   Only the value `created` adds data to the status. Where the library
-//!   records `effective`, the element also has the status `Element
-//!   effective`. The item gives that data one time only.
+//! - `oll:status`: what happened in *this publication*. `Element added` on a
+//!   document means new to the library, not newly written.
+//! - `oll:reason`: the library's note, which can disagree with the status, so
+//!   the item labels it rather than folding it into that sentence.
+//! - `oll:buildReason`: why the document has a version on this date. Only
+//!   `created` adds anything the status does not already say.
 //!
-//! A change to a collection carries none of these three. A collection is a
-//! folder of the archive, for example `/us/nsn/mohican/council/resolutions`.
-//! The library records only what happened to it, so its item says that and
-//! nothing more.
-//!
-//! The text for the reader is plain language. The status tokens that a client
-//! filters on stay in the categories of the item.
+//! A collection carries none of the three, so its item reports only what
+//! happened to it. The text is plain language; the tokens a client filters on
+//! stay in the item's categories.
 use chrono::{NaiveDate, TimeZone as _, Utc};
 use rss::{Category, Guid, Item};
 
@@ -33,36 +22,31 @@ use crate::utils::md5;
 use super::super::doc_transform::format_date_display;
 use super::url;
 
-/// The `oll:buildReason` value for the date on which the library made the
-/// document. No status gives this data.
+/// The `oll:buildReason` for the date the library made the document. No
+/// status gives this.
 const CREATED: &str = "created";
 
-/// The `oll:buildReason` value for the date on which the document became
-/// legally effective. The status `Element effective` gives the same data.
+/// The `oll:buildReason` for the date the document took effect. The status
+/// `Element effective` says the same.
 const EFFECTIVE: &str = "effective";
 
 /// The words that the statuses of an element make, as a reader reads them.
 struct Phrasing {
-    /// The first word of the title of the item. A reader can then read down
-    /// the left edge of a list of items. The word is first and not last,
-    /// because the titles in the libraries contain their own dashes. An
-    /// example is "Chapter ENV.02 - Forest Resources Ordinance".
+    /// The first word of the item's title, so a reader can read down the
+    /// left edge of a list. Leading, because library titles hold their own
+    /// dashes: "Chapter ENV.02 - Forest Resources Ordinance".
     title_prefix: &'static str,
-    /// The first sentence of the description. It tells what happened, and
-    /// when it happened.
+    /// The first sentence of the description: what happened, and when.
     happened: String,
     /// True if the library added the element in this version. Two sentences
-    /// of the description use this field. One sentence speaks about an
-    /// earlier version. The other speaks about a creation date that the
-    /// library did not record.
+    /// of the description use it.
     was_added: bool,
+    /// True if this item reports the element as removed. The link uses it.
+    was_removed: bool,
 }
 
-/// The RSS category of one status. A client filters on this category.
-///
-/// A status that [`Status`] does not know becomes `updated`. Only a row from
-/// a later version of the ingest can hold such a status. The feed reports
-/// such a change as an update. It removes no recorded change.
+/// The RSS category of one status, which a client filters on. A status
+/// [`Status`] does not know becomes `updated` rather than being dropped.
 const fn category_for(status: i64) -> &'static str {
     match Status::from_int(status) {
         Some(Status::ElementAdded) => "added",
@@ -73,17 +57,11 @@ const fn category_for(status: i64) -> &'static str {
     }
 }
 
-/// The words for the statuses of one element, for a document or for a section
-/// in a document.
+/// The words for the statuses of one element.
 ///
-/// `Element added` means one thing for a document and another for a section.
-/// A document becomes part of the archive on that date, and the archive can
-/// hold a document that a person made many years earlier. A section becomes
-/// part of its document in that version. The same status needs different
-/// words for each of them.
-///
-/// If an element is added and effective in one version, the item reports one
-/// event, because one event happened.
+/// `Element added` means different things for a document and for a section
+/// in one, so each needs its own words. An element added and made effective
+/// in one version is one event, and reads as one.
 fn phrasing_for(change: &ElementChange, display_date: &str) -> Phrasing {
     let has = |wanted: &Status| change.statuses.contains(&wanted.to_int());
     let added = has(&Status::ElementAdded);
@@ -141,18 +119,15 @@ fn phrasing_for(change: &ElementChange, display_date: &str) -> Phrasing {
         title_prefix,
         happened,
         was_added: added,
+        was_removed: removed && !added,
     }
 }
 
 /// The words for the statuses of one collection.
 ///
-/// The title names the kind, because a reader who reads down a list of titles
-/// cannot otherwise tell a folder of the archive from a document in it. The
-/// description then needs no second mention of it.
-///
-/// The archive records only `Element added` and `Element changed` against a
-/// collection today. The other two statuses have words here as well, so that
-/// a feed reports them if a later version of the ingest writes them.
+/// The title names the kind, because a list of titles would not otherwise
+/// tell a folder from a document in it. The archive records only added and
+/// changed today; the other two have words here in case that changes.
 fn collection_phrasing(
     added: bool,
     removed: bool,
@@ -181,14 +156,12 @@ fn collection_phrasing(
         title_prefix,
         happened,
         was_added: added,
+        was_removed: removed && !added,
     }
 }
 
-/// The name of the element that changed.
-///
-/// This is the title that the library recorded for the element in that
-/// version. If the ingest took the version before the server stored titles,
-/// this is the path of the element.
+/// The title the library recorded for the element in that version, or its
+/// path where the ingest predates stored titles.
 fn element_name(change: &ElementChange) -> &str {
     let recorded = change
         .title
@@ -198,25 +171,37 @@ fn element_name(change: &ElementChange) -> &str {
     recorded.unwrap_or_else(|| change.url.trim_start_matches('/'))
 }
 
+/// The version the link of an item points at.
+///
+/// `_date` serves what the archive held on a date, so the version that
+/// removed an element answers 404 for it. A removal links to the version
+/// before it instead, or to its own where there is none.
+fn link_date<'change>(change: &'change ElementChange, phrasing: &Phrasing) -> &'change str {
+    if phrasing.was_removed {
+        if let Some(previous) = change.previous_date.as_deref() {
+            return previous;
+        }
+    }
+    &change.codified_date
+}
+
 /// Makes one RSS item for one change to one element in one version.
 #[must_use]
 pub fn build(base_url: &str, change: &ElementChange) -> Item {
-    let date_link = url::element_link(base_url, &["_date", &change.codified_date], &change.url);
     // `format_date_display` hands back whatever it was given when that is
     // not a date, and the version table is not constrained to dates.
     let display_date = escape_html(&format_date_display(&change.codified_date));
     let phrasing = phrasing_for(change, &display_date);
+    let date_link = url::element_link(
+        base_url,
+        &["_date", link_date(change, &phrasing)],
+        &change.url,
+    );
 
-    // Not the dated link: two elements can be served at one URL - the dev
-    // archive has five such pairs - so the link does not identify an item,
-    // and a reader keying on the guid would drop one of the two. It is also
-    // deliberately host-free, because the links are built from the request's
-    // own Host header: a reader that ever received a response built from a
-    // different host would otherwise see every entry again as new.
-    //
-    // The materialized path is the element's identity, hashed to keep the
-    // value opaque and stable. That makes it no longer a URL, hence not a
-    // permalink.
+    // Not the dated link: two elements can share a URL, so a reader keying
+    // on the guid would drop one. Host-free too, or a reader that once saw
+    // another host would see every entry again as new. The materialized path
+    // is the identity, hashed to keep it opaque, so it is not a permalink.
     let mut guid = Guid::default();
     guid.set_value(format!(
         "urn:taf:{}:{}",
@@ -236,10 +221,12 @@ pub fn build(base_url: &str, change: &ElementChange) -> Item {
         .collect();
 
     let mut item = Item::default();
+    // Not escaped here: the `rss` crate escapes a title as it writes it. It
+    // writes the description in CDATA, which it does not escape.
     item.set_title(format!(
         "{}: {}",
         phrasing.title_prefix,
-        escape_html(element_name(change))
+        element_name(change)
     ));
     item.set_link(date_link);
     item.set_guid(guid);
@@ -251,16 +238,11 @@ pub fn build(base_url: &str, change: &ElementChange) -> Item {
     item
 }
 
-/// The description of the item. Each paragraph answers one question. The
-/// first paragraph tells what happened and what is different. The second
-/// gives the note of the library about the element. The third tells what the
-/// library records about the dates of the document.
+/// The description: what happened and what is different, then the library's
+/// note, then what it records about the document's dates.
 ///
-/// A space and the markup divide the paragraphs. A reader that removes the
-/// tags then keeps the sentences apart. Only the first paragraph is always
-/// present. The library records a note on 1.6% of the changes. It records a
-/// build reason on about a quarter of the versions. The usual item is one
-/// line.
+/// A space as well as the markup divides the paragraphs, so a reader that
+/// strips tags keeps the sentences apart. Only the first is always there.
 fn description(base_url: &str, change: &ElementChange, phrasing: &Phrasing) -> String {
     let mut paragraphs = vec![format!(
         "{}{}",
@@ -285,14 +267,11 @@ fn description(base_url: &str, change: &ElementChange, phrasing: &Phrasing) -> S
         .join(" ")
 }
 
-/// The sentence about the difference between this version of the element and
-/// the version before it. The first paragraph ends with this sentence.
+/// The sentence that ends the first paragraph, linking the difference the
+/// library serves at `_compare/{older}/{newer}/{path}`.
 ///
-/// The library serves the difference at `_compare/{older}/{newer}/{path}`. A
-/// reader that follows a change wants to see it. If the library recorded no
-/// earlier change to the element, there is nothing to compare. The sentence
-/// gives this fact for an element that changed. It does not give it for a new
-/// element, because the first sentence already tells that the element is new.
+/// With no earlier change there is nothing to compare, which the sentence
+/// says for a changed element but not for a new one: it is already new.
 fn difference_sentence(base_url: &str, change: &ElementChange, phrasing: &Phrasing) -> String {
     change.previous_date.as_ref().map_or_else(
         || {
@@ -317,15 +296,12 @@ fn difference_sentence(base_url: &str, change: &ElementChange, phrasing: &Phrasi
     )
 }
 
-/// The sentences for `oll:buildReason`, where it gives data that the statuses
-/// do not give.
+/// The sentences for `oll:buildReason`, where it says what the statuses do
+/// not.
 ///
-/// The item does not repeat `effective`. Where the library records it, the
-/// element also has the status `Element effective`, and the first paragraph
-/// already reports it. The value `created` is important, and the absence of
-/// `created` is also important. A document can be effective but not created.
-/// The archive publishes such a document for the first time, many years after
-/// a person made it. A tribal archive adds many such documents.
+/// `effective` is not repeated: the status already reports it. Both the
+/// presence and the absence of `created` matter, because a document can be
+/// effective without being created now, which is common in these archives.
 fn build_reason_sentences(change: &ElementChange, phrasing: &Phrasing) -> Vec<String> {
     if change.build_reasons.is_empty() {
         return vec![];
@@ -346,9 +322,9 @@ fn build_reason_sentences(change: &ElementChange, phrasing: &Phrasing) -> Vec<St
         .any(|reason| reason == EFFECTIVE)
         && !change.statuses.contains(&Status::ElementEffective.to_int())
     {
-        // Every version measured in the archive that records `effective` also
-        // carries `Element effective`, so the first paragraph covers it. If
-        // that ever stops holding, say it rather than drop it.
+        // Where the archive records `effective` it also carries the status
+        // `Element effective`, so the first paragraph covers it. If that ever
+        // stops holding, say it rather than drop it.
         sentences.push(
             "The library records this as the date the document took legal effect.".to_owned(),
         );
@@ -370,11 +346,8 @@ fn build_reason_sentences(change: &ElementChange, phrasing: &Phrasing) -> Vec<St
     sentences
 }
 
-/// Replaces the characters that an HTML reader of the description reads as
-/// markup.
-///
-/// This function also replaces `>`. No value can then make the `]]>` that
-/// closes the CDATA section that holds the description.
+/// Replaces the characters an HTML reader of the description reads as
+/// markup. `>` included, so no value can close the description's CDATA.
 fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -383,21 +356,17 @@ fn escape_html(text: &str) -> String {
 
 /// Replaces the characters that must not go into a quoted HTML attribute.
 ///
-/// The links are absolute, and their host comes from a header of the request.
-/// If `Url::parse` rejects that host, [`url::join`] does not encode it. A
-/// quotation mark in such a host closes the `href` attribute. The characters
-/// after it become more attributes of the link.
+/// A link's host comes from a request header. If `Url::parse` rejects that
+/// host, [`url::join`] does not encode it, and a quotation mark in it would
+/// close the `href` attribute.
 fn escape_attribute(text: &str) -> String {
     escape_html(text)
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
 
-/// Makes an RFC 2822 time stamp at 00:00 UTC from a `YYYY-MM-DD` date. The
-/// RSS `pubDate` field needs this format.
-///
-/// Returns `None` if this function cannot read the date. The item then has no
-/// `pubDate`. An empty `pubDate` is not correct RSS 2.0.
+/// An RFC 2822 time stamp at 00:00 UTC from a `YYYY-MM-DD` date, as
+/// `pubDate` needs. `None` if unreadable: an empty `pubDate` is not valid.
 fn rfc2822_midnight_utc(date: &str) -> Option<String> {
     let naive_date = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
     naive_date
@@ -471,7 +440,7 @@ mod tests {
 
     #[test]
     fn a_document_added_and_effective_on_one_date_is_one_item() {
-        // 9,317 pairs in the dev archive carry both; two items for one event
+        // A document can carry both statuses; two items for one event
         // reads as two events.
         let change = document(vec![0, 1], vec![]);
 
@@ -499,6 +468,59 @@ mod tests {
             Some("https://example.com/_date/2024-03-15/us/dc/council/code/1-101")
         );
         assert_eq!(item.pub_date(), Some("Fri, 15 Mar 2024 00:00:00 +0000"));
+    }
+
+    #[test]
+    fn a_removed_element_links_to_the_last_version_that_served_it() {
+        let change = section(vec![3], Some("Section 1-101"))
+            .with_previous_date(Some("2023-11-02".to_owned()));
+
+        let item = build("https://example.com", &change);
+
+        // Not 2024-03-15: that version removed the element, and `_date`
+        // answers 404 for a path it no longer serves.
+        assert_eq!(
+            item.link(),
+            Some("https://example.com/_date/2023-11-02/us/dc/council/code/1-101")
+        );
+    }
+
+    #[test]
+    fn a_removed_collection_links_to_the_last_version_that_served_it() {
+        let change = collection(vec![3]).with_previous_date(Some("2021-01-28".to_owned()));
+
+        let item = build("https://example.com", &change);
+
+        assert_eq!(
+            item.link(),
+            Some("https://example.com/_date/2021-01-28/us/nsn/mohican/council/bylaws")
+        );
+    }
+
+    #[test]
+    fn a_removal_with_no_earlier_change_keeps_its_own_version() {
+        let item = build(
+            "https://example.com",
+            &section(vec![3], Some("Section 1-101")),
+        );
+
+        assert_eq!(
+            item.link(),
+            Some("https://example.com/_date/2024-03-15/us/dc/council/code/1-101")
+        );
+    }
+
+    #[test]
+    fn an_element_added_and_removed_in_one_version_links_to_that_version() {
+        let change = section(vec![0, 3], Some("Section 1-101"))
+            .with_previous_date(Some("2023-11-02".to_owned()));
+
+        let item = build("https://example.com", &change);
+
+        assert_eq!(
+            item.link(),
+            Some("https://example.com/_date/2024-03-15/us/dc/council/code/1-101")
+        );
     }
 
     #[test]
@@ -777,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn markup_in_a_title_or_note_is_escaped() {
+    fn a_title_carries_its_own_characters_and_a_note_is_escaped() {
         let change = ElementChange::new(
             "2024-03-15".to_owned(),
             "Code|1-101|".to_owned(),
@@ -791,7 +813,10 @@ mod tests {
         let item = build("https://example.com", &change);
         let description = item.description().unwrap_or_default();
 
-        assert!(!item.title().unwrap_or_default().contains("<script>"));
+        // The crate escapes a title as it writes it; escaping it here too
+        // would send `&amp;amp;`. CDATA is not escaped, so the description
+        // escapes its own.
+        assert_eq!(item.title(), Some("Updated: <script>alert(1)</script>"));
         assert!(
             description.contains("Library note: a &amp; b."),
             "{description}"
