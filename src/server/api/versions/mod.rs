@@ -21,6 +21,7 @@ use crate::{
 
 use self::response::messages;
 
+use super::menu;
 use super::state::{App as AppState, Global as _};
 
 /// Name of the current publication.
@@ -70,6 +71,10 @@ pub async fn versions(
         .iter()
         .find(|pb| pb.name == active_publication_name);
 
+    // Taken before `publications` is modified below.
+    let menu_publication_id =
+        active_publication.map_or_else(|| current_publication.id.clone(), |pb| pb.id.clone());
+
     let is_current_publication = active_publication_name == current_publication.name
         || active_publication_name == CURRENT_PUBLICATION_NAME.to_lowercase();
 
@@ -82,23 +87,8 @@ pub async fn versions(
         vec![]
     };
 
-    // active version is the version the user is looking at right now
     let active_version =
-        NaiveDate::parse_from_str(params.date.as_deref().unwrap_or_default(), "%Y-%m-%d")
-            .map_or_else(
-                |_| {
-                    if is_current_publication {
-                        CURRENT_VERSION_DATE.to_owned()
-                    } else {
-                        // Historical publications have no "current" version: default to
-                        // the publication's own latest (real, dated) version instead.
-                        versions
-                            .first()
-                            .map_or_else(|| CURRENT_VERSION_DATE.to_owned(), |ver| ver.date.clone())
-                    }
-                },
-                |date| date.to_string(),
-            );
+        resolve_active_version(params.date.as_deref(), is_current_publication, &versions);
     let active_compare_to = params.compare_date.clone().map(|date| {
         NaiveDate::parse_from_str(&date, "%Y-%m-%d")
             .map_or_else(|_| date, |active_date| active_date.to_string())
@@ -136,16 +126,73 @@ pub async fn versions(
         ),
     );
 
-    HttpResponse::Ok().json(response::Versions::build(
-        &active_publication_name,
-        active_version,
-        active_compare_to,
-        &url,
-        &publications,
-        &current_publication_name,
+    let menu = build_menu(
+        db,
+        &fonds,
+        &menu_publication_id,
+        &active_version,
         &versions,
-        messages,
-    ))
+        &url,
+        req.query_string(),
+    )
+    .await;
+
+    HttpResponse::Ok().json(
+        response::Versions::build(
+            &active_publication_name,
+            active_version,
+            active_compare_to,
+            &url,
+            &publications,
+            &current_publication_name,
+            &versions,
+            messages,
+        )
+        .with_menu(menu),
+    )
+}
+
+/// The version the user is looking at: the requested date, else `current`,
+/// else (for a historical publication) its latest dated version.
+fn resolve_active_version(
+    date: Option<&str>,
+    is_current_publication: bool,
+    versions: &[response::Version],
+) -> String {
+    NaiveDate::parse_from_str(date.unwrap_or_default(), "%Y-%m-%d").map_or_else(
+        |_| {
+            if is_current_publication {
+                CURRENT_VERSION_DATE.to_owned()
+            } else {
+                versions
+                    .first()
+                    .map_or_else(|| CURRENT_VERSION_DATE.to_owned(), |ver| ver.date.clone())
+            }
+        },
+        |parsed| parsed.to_string(),
+    )
+}
+
+/// Menu for the active version. `current` is resolved to the newest date.
+async fn build_menu(
+    db: &DatabaseConnection,
+    fonds: &str,
+    publication_id: &str,
+    active_version: &str,
+    versions: &[response::Version],
+    url: &str,
+    query: &str,
+) -> Option<menu::Menu> {
+    let version = if active_version == CURRENT_VERSION_DATE {
+        versions
+            .iter()
+            .find(|ver| ver.date != CURRENT_VERSION_DATE)
+            .map(|ver| ver.date.clone())?
+    } else {
+        active_version.to_owned()
+    };
+    let depth = menu::clamp_depth(menu::depth_from_query(query));
+    menu::build(db, fonds, publication_id, &version, url, depth).await
 }
 
 /// Get all the versions of a publication.

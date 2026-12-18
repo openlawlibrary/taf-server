@@ -15,7 +15,7 @@ const BUILD_REASON_SEPARATOR: char = '\u{1f}';
 /// and filters them the same way: change one, and change the other with it.
 ///
 /// `$1` is the publication id. `$2` is the fonds. `$3` is the requested URL.
-/// `$4` to `$7` are the two half-open ranges of the URLs below it.
+/// `$4` to `$9` are the three half-open ranges of the URLs below it.
 const COUNT_CHANGES_UNDER_URL: &str = "
     WITH changes AS (
     SELECT pv.version AS codified_date, dc.doc_mpath AS mpath
@@ -30,7 +30,8 @@ const COUNT_CHANGES_UNDER_URL: &str = "
         AND de.fonds = $2
         AND (de.url = $3
              OR (de.url >= $4 AND de.url < $5)
-             OR (de.url >= $6 AND de.url < $7))
+             OR (de.url >= $6 AND de.url < $7)
+             OR (de.url >= $8 AND de.url < $9))
     GROUP BY dc.publication_version_id, dc.doc_mpath
     UNION ALL
     SELECT pv.version AS codified_date, lc.library_mpath AS mpath
@@ -45,7 +46,8 @@ const COUNT_CHANGES_UNDER_URL: &str = "
         AND lib.fonds = $2
         AND (lib.url = $3
              OR (lib.url >= $4 AND lib.url < $5)
-             OR (lib.url >= $6 AND lib.url < $7))
+             OR (lib.url >= $6 AND lib.url < $7)
+             OR (lib.url >= $8 AND lib.url < $9))
         AND (CAST(lc.status AS INTEGER) = 0 OR NOT EXISTS (
             SELECT 1
             FROM changed_library_document cld
@@ -65,7 +67,7 @@ const COUNT_CHANGES_UNDER_URL: &str = "
 /// Whether the archive holds an element or a collection at one URL or below
 /// it, in any publication.
 ///
-/// `$1` is the fonds. `$2` is the requested URL. `$3` to `$6` are the two
+/// `$1` is the fonds. `$2` is the requested URL. `$3` to `$8` are the three
 /// half-open ranges of the URLs below it.
 const EXISTS_UNDER_URL: &str = "
     SELECT EXISTS (
@@ -73,13 +75,15 @@ const EXISTS_UNDER_URL: &str = "
         WHERE de.fonds = $1
             AND (de.url = $2
                  OR (de.url >= $3 AND de.url < $4)
-                 OR (de.url >= $5 AND de.url < $6))
+                 OR (de.url >= $5 AND de.url < $6)
+                 OR (de.url >= $7 AND de.url < $8))
         UNION ALL
         SELECT 1 FROM library lib
         WHERE lib.fonds = $1
             AND (lib.url = $2
                  OR (lib.url >= $3 AND lib.url < $4)
-                 OR (lib.url >= $5 AND lib.url < $6))
+                 OR (lib.url >= $5 AND lib.url < $6)
+                 OR (lib.url >= $7 AND lib.url < $8))
         LIMIT 1
     )
 ";
@@ -100,8 +104,8 @@ const EXISTS_UNDER_URL: &str = "
 /// `changed_library_document` links the two. A row that adds the collection
 /// stays, because no document below it reports that.
 ///
-/// `$1` to `$7` are as in [`COUNT_CHANGES_UNDER_URL`]. `$8` is the
-/// limit and `$9` the offset.
+/// `$1` to `$9` are as in [`COUNT_CHANGES_UNDER_URL`]. `$10` is the limit and
+/// `$11` the offset.
 const FIND_CHANGES_UNDER_URL: &str = "
     SELECT codified_date, doc_mpath, url, title, statuses, change_reason,
            build_reasons, is_collection
@@ -132,7 +136,8 @@ const FIND_CHANGES_UNDER_URL: &str = "
         AND de.fonds = $2
         AND (de.url = $3
              OR (de.url >= $4 AND de.url < $5)
-             OR (de.url >= $6 AND de.url < $7))
+             OR (de.url >= $6 AND de.url < $7)
+             OR (de.url >= $8 AND de.url < $9))
     GROUP BY dc.publication_version_id, dc.doc_mpath
     UNION ALL
     SELECT
@@ -158,7 +163,8 @@ const FIND_CHANGES_UNDER_URL: &str = "
         AND lib.fonds = $2
         AND (lib.url = $3
              OR (lib.url >= $4 AND lib.url < $5)
-             OR (lib.url >= $6 AND lib.url < $7))
+             OR (lib.url >= $6 AND lib.url < $7)
+             OR (lib.url >= $8 AND lib.url < $9))
         AND (CAST(lc.status AS INTEGER) = 0 OR NOT EXISTS (
             SELECT 1
             FROM changed_library_document cld
@@ -170,7 +176,84 @@ const FIND_CHANGES_UNDER_URL: &str = "
     GROUP BY lc.publication_version_id, lc.library_mpath
     )
     ORDER BY codified_date DESC, url ASC, doc_mpath ASC
-    LIMIT $8 OFFSET $9
+    LIMIT $10 OFFSET $11
+";
+
+/// [`FIND_CHANGES_UNDER_URL`] for one version, without paging.
+///
+/// `$1` to `$9` are as in [`COUNT_CHANGES_UNDER_URL`]. `$10` is the version.
+const FIND_CHANGES_IN_VERSION_UNDER_URL: &str = "
+    SELECT codified_date, doc_mpath, url, title, statuses, change_reason,
+           build_reasons, is_collection
+    FROM (
+    SELECT
+        pv.version AS codified_date,
+        dc.doc_mpath AS doc_mpath,
+        de.url AS url,
+        et.title AS title,
+        group_concat(dc.status) AS statuses,
+        MAX(dc.change_reason) AS change_reason,
+        group_concat(dbr.reason, char(31)) AS build_reasons,
+        0 AS is_collection
+    FROM document_change dc
+    JOIN publication_has_publication_versions phpv
+        ON dc.publication_version_id = phpv.publication_version_id
+    JOIN publication_version pv
+        ON phpv.publication_version_id = pv.id
+    JOIN document_element de
+        ON de.doc_mpath = dc.doc_mpath
+    LEFT JOIN element_title et
+        ON et.publication_version_id = dc.publication_version_id
+        AND et.url = de.url
+    LEFT JOIN document_build_reason dbr
+        ON dbr.publication_version_id = dc.publication_version_id
+        AND dbr.doc_mpath = dc.doc_mpath
+    WHERE phpv.publication_id = $1
+        AND de.fonds = $2
+        AND pv.version = $10
+        AND (de.url = $3
+             OR (de.url >= $4 AND de.url < $5)
+             OR (de.url >= $6 AND de.url < $7)
+             OR (de.url >= $8 AND de.url < $9))
+    GROUP BY dc.publication_version_id, dc.doc_mpath
+    UNION ALL
+    SELECT
+        pv.version AS codified_date,
+        lc.library_mpath AS doc_mpath,
+        lib.url AS url,
+        et.title AS title,
+        group_concat(lc.status) AS statuses,
+        NULL AS change_reason,
+        NULL AS build_reasons,
+        1 AS is_collection
+    FROM library_change lc
+    JOIN publication_has_publication_versions phpv
+        ON lc.publication_version_id = phpv.publication_version_id
+    JOIN publication_version pv
+        ON phpv.publication_version_id = pv.id
+    JOIN library lib
+        ON lib.mpath = lc.library_mpath
+    LEFT JOIN element_title et
+        ON et.publication_version_id = lc.publication_version_id
+        AND et.url = lib.url
+    WHERE phpv.publication_id = $1
+        AND lib.fonds = $2
+        AND pv.version = $10
+        AND (lib.url = $3
+             OR (lib.url >= $4 AND lib.url < $5)
+             OR (lib.url >= $6 AND lib.url < $7)
+             OR (lib.url >= $8 AND lib.url < $9))
+        AND (CAST(lc.status AS INTEGER) = 0 OR NOT EXISTS (
+            SELECT 1
+            FROM changed_library_document cld
+            JOIN document_change dc2
+                ON dc2.id = cld.document_change_id
+            WHERE cld.library_mpath = lc.library_mpath
+                AND dc2.publication_version_id = lc.publication_version_id
+        ))
+    GROUP BY lc.publication_version_id, lc.library_mpath
+    )
+    ORDER BY url ASC, doc_mpath ASC
 ";
 
 /// The URL ranges that hold all the elements below one URL.
@@ -187,13 +270,19 @@ struct DescendantBounds {
     segment_start: String,
     /// The URL after the last of that range.
     segment_end: String,
+    /// The first URL of the `{url}.` range: parts like `/code/ENV.02`.
+    name_start: String,
+    /// The URL after the last of that range.
+    name_end: String,
 }
 
-/// The two half-open ranges of the URLs below `url`.
+/// The three half-open ranges of the URLs below `url`.
 ///
 /// `SQLite` compares text by bytes, and the byte after `#` is `$`, after `/`
 /// is `0`. Better than a `LIKE` prefix: no `%` or `_` in a URL is read as a
 /// wildcard, and one range from `#` to `0` would hold `/code-of-conduct`.
+/// The byte after `.` is `/`, so `{url}.` to `{url}/` holds `/code/ENV.02`
+/// (and also `/code.html`, which archives don't use).
 fn descendant_url_bounds(url: &str) -> DescendantBounds {
     let trimmed = url.trim_end_matches('/');
     DescendantBounds {
@@ -201,6 +290,8 @@ fn descendant_url_bounds(url: &str) -> DescendantBounds {
         fragment_end: format!("{trimmed}$"),
         segment_start: format!("{trimmed}/"),
         segment_end: format!("{trimmed}0"),
+        name_start: format!("{trimmed}."),
+        name_end: format!("{trimmed}/"),
     }
 }
 
@@ -282,6 +373,8 @@ impl super::Manager for DatabaseConnection {
                     .bind(bounds.fragment_end)
                     .bind(bounds.segment_start)
                     .bind(bounds.segment_end)
+                    .bind(bounds.name_start)
+                    .bind(bounds.name_end)
                     .fetch_one(&mut *connection)
                     .await?
             }
@@ -308,6 +401,8 @@ impl super::Manager for DatabaseConnection {
                     .bind(bounds.fragment_end)
                     .bind(bounds.segment_start)
                     .bind(bounds.segment_end)
+                    .bind(bounds.name_start)
+                    .bind(bounds.name_end)
                     .fetch_one(&mut *connection)
                     .await?
             }
@@ -342,6 +437,8 @@ impl super::Manager for DatabaseConnection {
                     .bind(bounds.fragment_end)
                     .bind(bounds.segment_start)
                     .bind(bounds.segment_end)
+                    .bind(bounds.name_start)
+                    .bind(bounds.name_end)
                     .bind(i64::try_from(limit)?)
                     .bind(i64::try_from(offset)?)
                     .fetch_all(&mut *connection)
@@ -362,6 +459,39 @@ impl super::Manager for DatabaseConnection {
                 change.with_previous_date(previous)
             })
             .collect())
+    }
+
+    /// Every change at `url` and below it in `version`.
+    ///
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_changes_in_version_under_url(
+        &self,
+        url: &str,
+        fonds: &str,
+        publication_id: &str,
+        version: &str,
+    ) -> anyhow::Result<Vec<ElementChange>> {
+        let bounds = descendant_url_bounds(url);
+        let rows = match self.kind {
+            DatabaseKind::Sqlite => {
+                let mut connection = self.pool.acquire().await?;
+                sqlx::query_as::<_, ElementChangeRow>(FIND_CHANGES_IN_VERSION_UNDER_URL)
+                    .bind(publication_id)
+                    .bind(fonds)
+                    .bind(url)
+                    .bind(bounds.fragment_start)
+                    .bind(bounds.fragment_end)
+                    .bind(bounds.segment_start)
+                    .bind(bounds.segment_end)
+                    .bind(bounds.name_start)
+                    .bind(bounds.name_end)
+                    .bind(version)
+                    .fetch_all(&mut *connection)
+                    .await?
+            }
+        };
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 }
 
@@ -476,10 +606,11 @@ mod tests {
         }
     }
 
-    /// True if `url` is in one of the two ranges of `bounds`.
+    /// True if `url` is in one of the ranges of `bounds`.
     fn is_within(bounds: &DescendantBounds, url: &str) -> bool {
         (url >= bounds.fragment_start.as_str() && url < bounds.fragment_end.as_str())
             || (url >= bounds.segment_start.as_str() && url < bounds.segment_end.as_str())
+            || (url >= bounds.name_start.as_str() && url < bounds.name_end.as_str())
     }
 
     #[test]
@@ -506,10 +637,30 @@ mod tests {
 
         assert!(!is_within(&bounds, "/code-of-conduct"));
         assert!(!is_within(&bounds, "/codex/1-101"));
-        assert!(!is_within(&bounds, "/code.html"));
         assert!(!is_within(&bounds, "/code%20old"));
         // The requested path itself is matched by equality, not by a range.
         assert!(!is_within(&bounds, "/code"));
+    }
+
+    #[test]
+    fn descendant_bounds_cover_the_parts_written_into_one_name() {
+        // A library writes a chapter of title ENV as `/code/ENV.02`.
+        let bounds = descendant_url_bounds("/code/ENV");
+
+        assert!(is_within(&bounds, "/code/ENV.02"));
+        assert!(is_within(&bounds, "/code/ENV.02.10"));
+        assert!(!is_within(&bounds, "/code/ENVELOPE"));
+    }
+
+    #[test]
+    fn descendant_bounds_cover_numbered_parts_and_not_a_longer_name() {
+        let bounds = descendant_url_bounds("/10");
+
+        assert!(is_within(&bounds, "/10.1"));
+        assert!(is_within(&bounds, "/10.2"));
+        assert!(is_within(&bounds, "/10.1.3"));
+        assert!(!is_within(&bounds, "/10code"));
+        assert!(!is_within(&bounds, "/100"));
     }
 
     #[test]
@@ -528,6 +679,8 @@ mod tests {
         assert_eq!(with_slash.segment_end, without.segment_end);
         assert_eq!(with_slash.fragment_start, without.fragment_start);
         assert_eq!(with_slash.fragment_end, without.fragment_end);
+        assert_eq!(with_slash.name_start, without.name_start);
+        assert_eq!(with_slash.name_end, without.name_end);
     }
 
     #[test]

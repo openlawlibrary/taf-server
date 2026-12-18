@@ -47,6 +47,18 @@ pub trait Manager {
         limit: usize,
         offset: usize,
     ) -> anyhow::Result<Vec<ElementChange>>;
+
+    /// Every change at `url` and below it in `version`, ordered by URL.
+    ///
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_changes_in_version_under_url(
+        &self,
+        url: &str,
+        fonds: &str,
+        publication_id: &str,
+        version: &str,
+    ) -> anyhow::Result<Vec<ElementChange>>;
 }
 
 /// How many changes a feed holds, and how many are in its newest version.

@@ -4,6 +4,8 @@ use chrono::NaiveDate;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::server::api::menu::Menu;
+
 use crate::db::models;
 
 use self::messages::Historical;
@@ -35,6 +37,8 @@ pub struct Versions {
     pub publications: BTreeMap<Reverse<String>, Publication>,
     /// Messages for the versions endpoint.
     pub messages: Historical,
+    /// Changes in the active version, if the menu was built.
+    pub menu: Option<Menu>,
 }
 
 /// Features for the versions endpoint.
@@ -144,7 +148,15 @@ impl Versions {
                 sorted_publications
             },
             messages,
+            menu: None,
         }
+    }
+
+    /// Sets the menu.
+    #[must_use]
+    pub fn with_menu(mut self, menu: Option<Menu>) -> Self {
+        self.menu = menu;
+        self
     }
 
     /// Returns a formatted display date.
