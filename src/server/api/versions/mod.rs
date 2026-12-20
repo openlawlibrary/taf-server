@@ -12,6 +12,7 @@ use crate::{
         models::{
             document_change, document_element, library, library_change,
             publication::{self, Publication},
+            publication_version,
         },
         DatabaseConnection,
     },
@@ -87,8 +88,12 @@ pub async fn versions(
         vec![]
     };
 
-    let active_version =
-        resolve_active_version(params.date.as_deref(), is_current_publication, &versions);
+    let active_version = resolve_active_version(
+        db,
+        params.date.as_deref(),
+        active_publication.filter(|_| !is_current_publication),
+    )
+    .await;
     let active_compare_to = params.compare_date.clone().map(|date| {
         NaiveDate::parse_from_str(&date, "%Y-%m-%d")
             .map_or_else(|_| date, |active_date| active_date.to_string())
@@ -109,7 +114,7 @@ pub async fn versions(
             .clone_into(&mut active_publication_name);
     }
 
-    response::Version::insert_if_not_present(&mut versions, params.date.clone());
+    response::Version::insert_if_not_present(&mut versions, Some(active_version.clone()));
     response::Version::insert_if_not_present(&mut versions, active_compare_to.clone());
 
     finalize_versions(&mut versions, is_current_publication);
@@ -131,7 +136,7 @@ pub async fn versions(
         &fonds,
         &menu_publication_id,
         &active_version,
-        &versions,
+        active_compare_to.as_deref(),
         &url,
         req.query_string(),
     )
@@ -152,47 +157,91 @@ pub async fn versions(
     )
 }
 
-/// The version the user is looking at: the requested date, else `current`,
-/// else (for a historical publication) its latest dated version.
-fn resolve_active_version(
+/// The version the user is looking at: the requested date, else latest
+/// for this publication
+async fn resolve_active_version(
+    db: &DatabaseConnection,
     date: Option<&str>,
-    is_current_publication: bool,
-    versions: &[response::Version],
+    historical: Option<&Publication>,
 ) -> String {
-    NaiveDate::parse_from_str(date.unwrap_or_default(), "%Y-%m-%d").map_or_else(
-        |_| {
-            if is_current_publication {
-                CURRENT_VERSION_DATE.to_owned()
-            } else {
-                versions
-                    .first()
-                    .map_or_else(|| CURRENT_VERSION_DATE.to_owned(), |ver| ver.date.clone())
-            }
-        },
-        |parsed| parsed.to_string(),
-    )
+    if let Some(parsed) = date.and_then(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()) {
+        return parsed.to_string();
+    }
+    match historical {
+        Some(publication) => newest_version(db, &publication.id)
+            .await
+            .unwrap_or_else(|| CURRENT_VERSION_DATE.to_owned()),
+        None => CURRENT_VERSION_DATE.to_owned(),
+    }
 }
 
-/// Menu for the active version. `current` is resolved to the newest date.
+/// The newest version of a publication. `None` if it has none, or if the
+/// database cannot be read (logged).
+async fn newest_version(db: &DatabaseConnection, publication_id: &str) -> Option<String> {
+    publication_version::Manager::find_newest_version(db, publication_id)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::error!(error = %err, "Could not read the newest version of {publication_id}");
+            None
+        })
+}
+
+/// The versions the menu covers.
+///
+/// The active version alone, or with a compare date, every change between the
+/// two dates. `current` is `newest`, the publication's newest version, and a
+/// compare date that is neither a date nor `current` is ignored. `None` if
+/// `current` is asked for and there is no `newest`.
+fn menu_span(
+    active_version: &str,
+    compare_to: Option<&str>,
+    newest: Option<&str>,
+) -> Option<menu::Span> {
+    let version = resolve_menu_date(active_version, newest)?;
+    let compared = compare_to
+        .filter(|date| {
+            *date == CURRENT_VERSION_DATE || NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+        })
+        .and_then(|date| resolve_menu_date(date, newest));
+    Some(compared.map_or_else(
+        || menu::Span::single(version.clone()),
+        |other| menu::Span::between(version.clone(), other),
+    ))
+}
+
+/// `date`, or `newest` for `current`.
+fn resolve_menu_date(date: &str, newest: Option<&str>) -> Option<String> {
+    if date == CURRENT_VERSION_DATE {
+        newest.map(ToOwned::to_owned)
+    } else {
+        Some(date.to_owned())
+    }
+}
+
+/// Menu for the active version (or compare span), at the depth the query asks
+/// for.
+///
+/// `current` is the publication's newest version, not the newest version of
+/// the path: the menu covers everything below the path.
 async fn build_menu(
     db: &DatabaseConnection,
     fonds: &str,
     publication_id: &str,
     active_version: &str,
-    versions: &[response::Version],
+    compare_to: Option<&str>,
     url: &str,
     query: &str,
 ) -> Option<menu::Menu> {
-    let version = if active_version == CURRENT_VERSION_DATE {
-        versions
-            .iter()
-            .find(|ver| ver.date != CURRENT_VERSION_DATE)
-            .map(|ver| ver.date.clone())?
+    let wants_current =
+        active_version == CURRENT_VERSION_DATE || compare_to == Some(CURRENT_VERSION_DATE);
+    let newest = if wants_current {
+        newest_version(db, publication_id).await
     } else {
-        active_version.to_owned()
+        None
     };
+    let span = menu_span(active_version, compare_to, newest.as_deref())?;
     let depth = menu::clamp_depth(menu::depth_from_query(query));
-    menu::build(db, fonds, publication_id, &version, url, depth).await
+    menu::build(db, fonds, publication_id, &span, url, depth).await
 }
 
 /// Get all the versions of a publication.
@@ -316,8 +365,69 @@ pub(in crate::server::api) fn clean_url_path(path: &str) -> String {
 )]
 mod tests {
     use super::{
-        finalize_versions, format_date, response, CURRENT_VERSION_DATE, CURRENT_VERSION_NAME,
+        finalize_versions, format_date, menu, menu_span, response, CURRENT_VERSION_DATE,
+        CURRENT_VERSION_NAME,
     };
+
+    /// The newest version of the publication in the menu span tests.
+    const NEWEST: &str = "2024-06-01";
+
+    #[test]
+    fn menu_span_without_a_compare_date_is_the_active_version_alone() {
+        let span = menu_span("2024-01-01", None, Some(NEWEST));
+
+        assert_eq!(span, Some(menu::Span::single("2024-01-01".to_owned())));
+    }
+
+    #[test]
+    fn menu_span_with_a_compare_date_runs_from_the_older_date_to_the_newer() {
+        let span = menu_span("2024-06-01", Some("2024-01-01"), Some(NEWEST));
+
+        assert_eq!(
+            span,
+            Some(menu::Span::between(
+                "2024-01-01".to_owned(),
+                "2024-06-01".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn menu_span_resolves_current_on_either_side_to_the_newest_version() {
+        let expected = Some(menu::Span::between(
+            "2024-01-01".to_owned(),
+            "2024-06-01".to_owned(),
+        ));
+
+        assert_eq!(
+            menu_span("2024-01-01", Some(CURRENT_VERSION_DATE), Some(NEWEST)),
+            expected
+        );
+        assert_eq!(
+            menu_span(CURRENT_VERSION_DATE, Some("2024-01-01"), Some(NEWEST)),
+            expected
+        );
+    }
+
+    #[test]
+    fn menu_span_ignores_a_compare_date_that_is_not_a_date() {
+        let span = menu_span("2024-06-01", Some("<script>"), Some(NEWEST));
+
+        assert_eq!(span, Some(menu::Span::single("2024-06-01".to_owned())));
+    }
+
+    #[test]
+    fn menu_span_is_none_when_current_has_no_dated_version() {
+        assert_eq!(menu_span(CURRENT_VERSION_DATE, None, None), None);
+    }
+
+    #[test]
+    fn menu_span_resolves_current_to_the_publications_newest_version() {
+        assert_eq!(
+            menu_span(CURRENT_VERSION_DATE, None, Some(NEWEST)),
+            Some(menu::Span::single(NEWEST.to_owned()))
+        );
+    }
 
     #[test]
     fn format_date_when_not_a_date_expect_html_escaped() {

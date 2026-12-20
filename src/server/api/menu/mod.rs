@@ -1,4 +1,5 @@
-//! Menu of the elements changed in one version, below one path.
+//! Menu of the elements changed below one path, in one version or between
+//! two compared ones.
 
 /// Serialized menu.
 pub mod response;
@@ -42,7 +43,42 @@ pub fn depth_from_query(query: &str) -> Option<u32> {
     value.parse::<u32>().ok()
 }
 
-/// Menu of the changes below `path` in `version`.
+/// The versions a menu covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    /// For a compare, the older date. The changes in it are left out: the
+    /// compare starts from that version as it was.
+    pub since: Option<String>,
+    /// The version, or for a compare the newer date. Titles are as of it.
+    pub version: String,
+}
+
+impl Span {
+    /// One version.
+    #[must_use]
+    pub const fn single(version: String) -> Self {
+        Self {
+            since: None,
+            version,
+        }
+    }
+
+    /// The span between two dates, in either order.
+    #[must_use]
+    pub fn between(first: String, second: String) -> Self {
+        let (since, version) = if first <= second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        Self {
+            since: Some(since),
+            version,
+        }
+    }
+}
+
+/// Menu of the changes below `path` in `span`.
 ///
 /// Returns `None` (and logs) on a database error, so the version picker still
 /// works.
@@ -50,24 +86,40 @@ pub async fn build(
     db: &DatabaseConnection,
     fonds: &str,
     publication_id: &str,
-    version: &str,
+    span: &Span,
     path: &str,
     depth: usize,
 ) -> Option<Menu> {
-    let rows = match element_change::Manager::find_changes_in_version_under_url(
-        db,
-        path,
-        fonds,
-        publication_id,
-        version,
-    )
-    .await
-    {
+    let version = span.version.as_str();
+    let found = match span.since.as_deref() {
+        Some(since) => {
+            element_change::Manager::find_changes_between_versions_under_url(
+                db,
+                path,
+                fonds,
+                publication_id,
+                since,
+                version,
+            )
+            .await
+        }
+        None => {
+            element_change::Manager::find_changes_in_version_under_url(
+                db,
+                path,
+                fonds,
+                publication_id,
+                version,
+            )
+            .await
+        }
+    };
+    let rows = match found {
         Ok(rows) => rows,
         Err(err) => {
             tracing::error!(
                 error = %err,
-                "Could not read the changes under '{path}' in version {version} of fonds: {fonds}"
+                "Could not read the changes under '{path}' in {span:?} of fonds: {fonds}"
             );
             return None;
         }
@@ -92,6 +144,7 @@ pub async fn build(
 
     Some(Menu {
         version: version.to_owned(),
+        since: span.since.clone(),
         path: path.to_owned(),
         depth,
         nodes: tree::nest(&entries),

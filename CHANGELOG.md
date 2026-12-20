@@ -19,6 +19,10 @@ and this project adheres to a _modified_ form of _[Semantic Versioning][semver]_
   `atom:link` relations. Ingest now records `oll:buildReason` in a new
   `document_build_reason` table; an existing database needs `update --force` to record it
   for the versions an earlier ingest took. ([#152])
+- The changes menu of `/_api/versions/_compare/{date}/{compare_date}` now holds every change
+  after the older date, up to and including the newer, in whichever order the dates are given;
+  `current` stands for the newest version. The menu reports the older date as `since`, and an
+  element changed more than once in that span lists all its statuses under its newest title
 
 ### Changed
 

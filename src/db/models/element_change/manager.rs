@@ -5,6 +5,7 @@ use super::{ChangeCounts, ElementChange};
 use crate::db::{DatabaseConnection, DatabaseKind};
 use sqlx::QueryBuilder;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 /// The character between the build reasons of one change. The Unit
 /// Separator, which a build reason, an RDF token, cannot contain.
@@ -179,10 +180,14 @@ const FIND_CHANGES_UNDER_URL: &str = "
     LIMIT $10 OFFSET $11
 ";
 
-/// [`FIND_CHANGES_UNDER_URL`] for one version, without paging.
+/// [`FIND_CHANGES_UNDER_URL`] for chosen versions, without paging. Its
+/// `{version_filter}` says which versions: see
+/// [`FIND_CHANGES_IN_VERSION_UNDER_URL`] and
+/// [`FIND_CHANGES_BETWEEN_VERSIONS_UNDER_URL`].
 ///
-/// `$1` to `$9` are as in [`COUNT_CHANGES_UNDER_URL`]. `$10` is the version.
-const FIND_CHANGES_IN_VERSION_UNDER_URL: &str = "
+/// `$1` to `$9` are as in [`COUNT_CHANGES_UNDER_URL`]. An element changed in
+/// several of the versions comes once for each, newest first.
+const CHANGES_IN_VERSIONS_UNDER_URL: &str = "
     SELECT codified_date, doc_mpath, url, title, statuses, change_reason,
            build_reasons, is_collection
     FROM (
@@ -210,7 +215,7 @@ const FIND_CHANGES_IN_VERSION_UNDER_URL: &str = "
         AND dbr.doc_mpath = dc.doc_mpath
     WHERE phpv.publication_id = $1
         AND de.fonds = $2
-        AND pv.version = $10
+        AND {version_filter}
         AND (de.url = $3
              OR (de.url >= $4 AND de.url < $5)
              OR (de.url >= $6 AND de.url < $7)
@@ -238,7 +243,7 @@ const FIND_CHANGES_IN_VERSION_UNDER_URL: &str = "
         AND et.url = lib.url
     WHERE phpv.publication_id = $1
         AND lib.fonds = $2
-        AND pv.version = $10
+        AND {version_filter}
         AND (lib.url = $3
              OR (lib.url >= $4 AND lib.url < $5)
              OR (lib.url >= $6 AND lib.url < $7)
@@ -253,8 +258,19 @@ const FIND_CHANGES_IN_VERSION_UNDER_URL: &str = "
         ))
     GROUP BY lc.publication_version_id, lc.library_mpath
     )
-    ORDER BY url ASC, doc_mpath ASC
+    ORDER BY url ASC, doc_mpath ASC, codified_date DESC
 ";
+
+/// [`CHANGES_IN_VERSIONS_UNDER_URL`] for one version: `$10`.
+static FIND_CHANGES_IN_VERSION_UNDER_URL: LazyLock<String> =
+    LazyLock::new(|| CHANGES_IN_VERSIONS_UNDER_URL.replace("{version_filter}", "pv.version = $10"));
+
+/// [`CHANGES_IN_VERSIONS_UNDER_URL`] for the versions after `$10`, up to and
+/// including `$11`: what changed from the version of `$10` to that of `$11`.
+static FIND_CHANGES_BETWEEN_VERSIONS_UNDER_URL: LazyLock<String> = LazyLock::new(|| {
+    CHANGES_IN_VERSIONS_UNDER_URL
+        .replace("{version_filter}", "pv.version > $10 AND pv.version <= $11")
+});
 
 /// The URL ranges that hold all the elements below one URL.
 ///
@@ -472,27 +488,73 @@ impl super::Manager for DatabaseConnection {
         publication_id: &str,
         version: &str,
     ) -> anyhow::Result<Vec<ElementChange>> {
-        let bounds = descendant_url_bounds(url);
-        let rows = match self.kind {
-            DatabaseKind::Sqlite => {
-                let mut connection = self.pool.acquire().await?;
-                sqlx::query_as::<_, ElementChangeRow>(FIND_CHANGES_IN_VERSION_UNDER_URL)
-                    .bind(publication_id)
-                    .bind(fonds)
-                    .bind(url)
-                    .bind(bounds.fragment_start)
-                    .bind(bounds.fragment_end)
-                    .bind(bounds.segment_start)
-                    .bind(bounds.segment_end)
-                    .bind(bounds.name_start)
-                    .bind(bounds.name_end)
-                    .bind(version)
-                    .fetch_all(&mut *connection)
-                    .await?
-            }
-        };
-        Ok(rows.into_iter().map(Into::into).collect())
+        changes_in_versions_under_url(
+            self,
+            FIND_CHANGES_IN_VERSION_UNDER_URL.as_str(),
+            url,
+            fonds,
+            publication_id,
+            &[version],
+        )
+        .await
     }
+
+    /// Every change at `url` and below it in the versions after `after`, up
+    /// to and including `up_to`.
+    ///
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_changes_between_versions_under_url(
+        &self,
+        url: &str,
+        fonds: &str,
+        publication_id: &str,
+        after: &str,
+        up_to: &str,
+    ) -> anyhow::Result<Vec<ElementChange>> {
+        changes_in_versions_under_url(
+            self,
+            FIND_CHANGES_BETWEEN_VERSIONS_UNDER_URL.as_str(),
+            url,
+            fonds,
+            publication_id,
+            &[after, up_to],
+        )
+        .await
+    }
+}
+
+/// Runs `sql`, a form of [`CHANGES_IN_VERSIONS_UNDER_URL`], with the
+/// `versions` its filter binds from `$10` on.
+async fn changes_in_versions_under_url(
+    db: &DatabaseConnection,
+    sql: &'static str,
+    url: &str,
+    fonds: &str,
+    publication_id: &str,
+    versions: &[&str],
+) -> anyhow::Result<Vec<ElementChange>> {
+    let bounds = descendant_url_bounds(url);
+    let rows = match db.kind {
+        DatabaseKind::Sqlite => {
+            let mut connection = db.pool.acquire().await?;
+            let mut query = sqlx::query_as::<_, ElementChangeRow>(sql)
+                .bind(publication_id)
+                .bind(fonds)
+                .bind(url)
+                .bind(bounds.fragment_start)
+                .bind(bounds.fragment_end)
+                .bind(bounds.segment_start)
+                .bind(bounds.segment_end)
+                .bind(bounds.name_start)
+                .bind(bounds.name_end);
+            for version in versions {
+                query = query.bind(*version);
+            }
+            query.fetch_all(&mut *connection).await?
+        }
+    };
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 /// The head of the query that reads the dates on which document elements

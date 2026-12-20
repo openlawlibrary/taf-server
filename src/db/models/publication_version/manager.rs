@@ -1,8 +1,32 @@
 //! Manager for the `publication_version` model.
 use super::PublicationVersion;
-use crate::db::DatabaseTransaction;
+use crate::db::{DatabaseConnection, DatabaseKind, DatabaseTransaction};
 use async_trait::async_trait;
 use std::collections::HashSet;
+
+/// The newest version linked to a publication. `$1` is the publication id.
+const FIND_NEWEST_VERSION: &str = "
+    SELECT MAX(pv.version)
+    FROM publication_has_publication_versions phpv
+    JOIN publication_version pv ON pv.id = phpv.publication_version_id
+    WHERE phpv.publication_id = $1
+";
+
+#[async_trait]
+impl super::Manager for DatabaseConnection {
+    async fn find_newest_version(&self, publication_id: &str) -> anyhow::Result<Option<String>> {
+        let newest = match self.kind {
+            DatabaseKind::Sqlite => {
+                let mut connection = self.pool.acquire().await?;
+                sqlx::query_scalar::<_, Option<String>>(FIND_NEWEST_VERSION)
+                    .bind(publication_id)
+                    .fetch_one(&mut *connection)
+                    .await?
+            }
+        };
+        Ok(newest)
+    }
+}
 
 #[async_trait]
 impl super::TxManager for DatabaseTransaction {
