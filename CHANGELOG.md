@@ -19,15 +19,24 @@ and this project adheres to a _modified_ form of _[Semantic Versioning][semver]_
   `atom:link` relations. Ingest now records `oll:buildReason` in a new
   `document_build_reason` table; an existing database needs `update --force` to record it
   for the versions an earlier ingest took. ([#152])
+- Add a menu of the elements changed below a path, in one version or between two compared
+  dates, to `/_api/versions`, with url indexes to keep it fast ([#153])
 
 ### Changed
 
+- `/_api/versions` resolves the active version to the publication's newest version on or
+  before the requested date, and returns 404 when there is none ([#153])
+
 ### Fixed
+
+- Include parts written into one name, like `/code/ENV.02` below `/code/ENV`, in the changes
+  under a path ([#153])
 
 ### Removed
 
 [#151]: https://github.com/openlawlibrary/taf-server/pull/151
 [#152]: https://github.com/openlawlibrary/taf-server/pull/152
+[#153]: https://github.com/openlawlibrary/taf-server/pull/153
 
 ## [v0.8.1]
 

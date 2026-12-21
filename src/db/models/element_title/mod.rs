@@ -3,6 +3,23 @@ use serde::{Deserialize, Serialize};
 
 pub mod manager;
 
+/// Trait for reading element titles.
+#[async_trait]
+pub trait Manager {
+    /// Which of `urls` are elements of `fonds`, each with its newest title
+    /// at or before `version`.
+    ///
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_elements_with_titles(
+        &self,
+        fonds: &str,
+        publication_id: &str,
+        version: &str,
+        urls: &[String],
+    ) -> anyhow::Result<Vec<(String, Option<String>)>>;
+}
+
 /// Trait for managing transactional element titles.
 #[async_trait]
 pub trait TxManager {
