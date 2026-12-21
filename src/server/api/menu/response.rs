@@ -23,7 +23,7 @@ pub struct Menu {
 #[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Node {
-    /// Recorded title, or the last URL segment.
+    /// Recorded title, or the last URL segment, HTML-escaped.
     pub title: String,
     /// Element URL.
     pub url: String,

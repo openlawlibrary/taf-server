@@ -418,3 +418,85 @@ async fn test_historical_publication_without_a_date_is_at_its_newest_version_not
         "the picker lists the active version: {dates:?}"
     );
 }
+
+#[actix_web::test]
+async fn test_a_date_between_versions_is_the_version_on_or_before_it() {
+    let archive_path = initialize_menu_archive().await;
+
+    let (status, body) = get_json(
+        &archive_path,
+        "/_api/versions/_date/2024-02-01/test/menu/code",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["activeVersion"], OLDEST, "{body}");
+    assert_eq!(body["menu"]["version"], OLDEST, "{body}");
+    assert_eq!(
+        summarize(&body["menu"]["nodes"]),
+        vec![section("/test/menu/code/1-101", "Definitions", &["added"])]
+    );
+}
+
+#[actix_web::test]
+async fn test_without_a_date_the_active_version_is_the_publications_newest() {
+    let archive_path = initialize_menu_archive().await;
+
+    let (status, body) = get_json(&archive_path, "/_api/versions/test/menu/code/1-101").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["activeVersion"], NEWEST, "{body}");
+}
+
+#[actix_web::test]
+async fn test_a_date_before_the_first_version_is_not_found() {
+    let archive_path = initialize_menu_archive().await;
+
+    let path = archive_path.path();
+    let archive = Archive::parse(path.to_path_buf(), path, false).unwrap();
+    let db = common::get_db(path).await;
+    let repos_with_redirects = db.repos_with_redirects().await.unwrap_or_default();
+    let state = App {
+        archive,
+        db,
+        repos_with_redirects: Arc::new(RwLock::new(repos_with_redirects)),
+    };
+    let app = test::init_service(app::init(&state).unwrap()).await;
+    let req = test::TestRequest::get()
+        .uri("/_api/versions/_date/2023-01-01/test/menu")
+        .insert_header(("X-Fonds", FONDS))
+        .to_request();
+
+    assert_eq!(
+        test::call_service(&app, req).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[actix_web::test]
+async fn test_a_container_still_in_force_holds_its_changed_parts() {
+    let archive_path = initialize_menu_archive().await;
+    let db = common::get_db(archive_path.path()).await;
+    insert_element(&db, "Menu Code|part|", "/test/menu/code/part").await;
+    insert_element(&db, "Menu Code|part|1|", "/test/menu/code/part/1").await;
+    insert_change(&db, OLDEST, "Menu Code|part|", 0, "Part").await;
+    insert_change(&db, NEWEST, "Menu Code|part|1|", 0, "New section").await;
+
+    let (status, body) = get_json(
+        &archive_path,
+        "/_api/versions/_date/2024-06-01/test/menu/code",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let part = body["menu"]["nodes"]
+        .as_array()
+        .expect("menu nodes")
+        .iter()
+        .find(|node| node["url"] == "/test/menu/code/part")
+        .unwrap_or_else(|| panic!("the part holds the section: {body}"));
+    assert_eq!(
+        summarize(&part["children"]),
+        vec![section("/test/menu/code/part/1", "New section", &["added"])]
+    );
+}

@@ -7,11 +7,16 @@ pub mod manager;
 /// Trait for reading publication versions.
 #[async_trait]
 pub trait Manager {
-    /// The newest codified date of `publication_id`, if it has any version.
+    /// The newest codified date of `publication_id`, or with `at_or_before`
+    /// the newest one on or before that date, if there is one.
     ///
     /// # Errors
     /// Errors if the connection to the database fails.
-    async fn find_newest_version(&self, publication_id: &str) -> anyhow::Result<Option<String>>;
+    async fn find_newest_version(
+        &self,
+        publication_id: &str,
+        at_or_before: Option<&str>,
+    ) -> anyhow::Result<Option<String>>;
 }
 
 /// Trait for managing transactions on publication versions.

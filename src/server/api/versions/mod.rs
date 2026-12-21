@@ -88,12 +88,15 @@ pub async fn versions(
         vec![]
     };
 
-    let active_version = resolve_active_version(
-        db,
-        params.date.as_deref(),
-        active_publication.filter(|_| !is_current_publication),
-    )
-    .await;
+    let Some(active_version) =
+        resolve_active_version(db, params.date.as_deref(), &menu_publication_id).await
+    else {
+        tracing::warn!(
+            "No version of the publication on or before {:?}",
+            params.date
+        );
+        return HttpResponse::NotFound().body("No version found.");
+    };
     let active_compare_to = params.compare_date.clone().map(|date| {
         NaiveDate::parse_from_str(&date, "%Y-%m-%d")
             .map_or_else(|_| date, |active_date| active_date.to_string())
@@ -157,28 +160,29 @@ pub async fn versions(
     )
 }
 
-/// The version the user is looking at: the requested date, else latest
-/// for this publication
+/// The version the user is looking at: the publication's newest version on
+/// or before `date`, or without a date its newest version. `None` if it has
+/// no such version.
 async fn resolve_active_version(
     db: &DatabaseConnection,
     date: Option<&str>,
-    historical: Option<&Publication>,
-) -> String {
-    if let Some(parsed) = date.and_then(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()) {
-        return parsed.to_string();
-    }
-    match historical {
-        Some(publication) => newest_version(db, &publication.id)
-            .await
-            .unwrap_or_else(|| CURRENT_VERSION_DATE.to_owned()),
-        None => CURRENT_VERSION_DATE.to_owned(),
-    }
+    publication_id: &str,
+) -> Option<String> {
+    let at_or_before = date
+        .and_then(|text| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok())
+        .map(|parsed| parsed.to_string());
+    newest_version(db, publication_id, at_or_before.as_deref()).await
 }
 
-/// The newest version of a publication. `None` if it has none, or if the
-/// database cannot be read (logged).
-async fn newest_version(db: &DatabaseConnection, publication_id: &str) -> Option<String> {
-    publication_version::Manager::find_newest_version(db, publication_id)
+/// The newest version of a publication, or with `at_or_before` the newest
+/// one on or before that date. `None` if there is none, or if the database
+/// cannot be read (logged).
+async fn newest_version(
+    db: &DatabaseConnection,
+    publication_id: &str,
+    at_or_before: Option<&str>,
+) -> Option<String> {
+    publication_version::Manager::find_newest_version(db, publication_id, at_or_before)
         .await
         .unwrap_or_else(|err| {
             tracing::error!(error = %err, "Could not read the newest version of {publication_id}");
@@ -235,7 +239,7 @@ async fn build_menu(
     let wants_current =
         active_version == CURRENT_VERSION_DATE || compare_to == Some(CURRENT_VERSION_DATE);
     let newest = if wants_current {
-        newest_version(db, publication_id).await
+        newest_version(db, publication_id, None).await
     } else {
         None
     };

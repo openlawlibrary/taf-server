@@ -103,6 +103,16 @@ pub fn candidates(base: &str, url: &str) -> Option<Vec<String>> {
     Some(cuts)
 }
 
+/// `text` with the characters HTML gives meaning to escaped, as the
+/// versions messages are, so a client can insert a title as HTML.
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 /// Last URL segment, used when there is no title.
 fn fallback_title(url: &str) -> String {
     url.rsplit(['/', '#'])
@@ -209,11 +219,12 @@ fn build_node(
             .filter_map(|child| build_node(child, entries, children))
             .collect()
     });
+    let title = entry
+        .title
+        .clone()
+        .unwrap_or_else(|| fallback_title(&entry.url));
     Some(Node {
-        title: entry
-            .title
-            .clone()
-            .unwrap_or_else(|| fallback_title(&entry.url)),
+        title: escape_html(&title),
         url: entry.url.clone(),
         statuses: entry.statuses.clone(),
         is_collection: entry.is_collection,
@@ -230,7 +241,7 @@ fn build_node(
     reason = "tests"
 )]
 mod tests {
-    use super::{candidates, collect, fallback_title, nest, status_tokens, Change};
+    use super::{candidates, collect, escape_html, fallback_title, nest, status_tokens, Change};
     use std::collections::HashSet;
 
     /// A change with status `changed`.
@@ -428,5 +439,22 @@ mod tests {
     fn the_fallback_title_is_the_last_part_of_the_url() {
         assert_eq!(fallback_title("/code/title-27"), "title-27");
         assert_eq!(fallback_title("/charter#IV"), "IV");
+    }
+
+    #[test]
+    fn a_title_is_escaped_for_html() {
+        let mut titled = change("/path/a");
+        titled.title = Some(r#"<b>Smith & "Co"</b>'s"#.to_owned());
+        let entries = collect("/path", 1, &[titled], &elements(&[]));
+
+        assert_eq!(
+            nest(&entries)[0].title,
+            "&lt;b&gt;Smith &amp; &quot;Co&quot;&lt;/b&gt;&#39;s"
+        );
+    }
+
+    #[test]
+    fn escaping_leaves_plain_text_alone() {
+        assert_eq!(escape_html("§ 1-101. Definitions"), "§ 1-101. Definitions");
     }
 }
