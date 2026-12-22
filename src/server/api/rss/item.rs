@@ -175,14 +175,13 @@ fn element_name(change: &ElementChange) -> &str {
 ///
 /// `_date` serves what the archive held on a date, so the version that
 /// removed an element answers 404 for it. A removal links to the version
-/// before it instead, or to its own where there is none.
-fn link_date<'change>(change: &'change ElementChange, phrasing: &Phrasing) -> &'change str {
+/// before it instead, and has no link where there is none.
+fn link_date<'change>(change: &'change ElementChange, phrasing: &Phrasing) -> Option<&'change str> {
     if phrasing.was_removed {
-        if let Some(previous) = change.previous_date.as_deref() {
-            return previous;
-        }
+        change.previous_date.as_deref()
+    } else {
+        Some(&change.codified_date)
     }
-    &change.codified_date
 }
 
 /// Makes one RSS item for one change to one element in one version.
@@ -192,11 +191,8 @@ pub fn build(base_url: &str, change: &ElementChange) -> Item {
     // not a date, and the version table is not constrained to dates.
     let display_date = escape_html(&format_date_display(&change.codified_date));
     let phrasing = phrasing_for(change, &display_date);
-    let date_link = url::element_link(
-        base_url,
-        &["_date", link_date(change, &phrasing)],
-        &change.url,
-    );
+    let date_link = link_date(change, &phrasing)
+        .map(|date| url::element_link(base_url, &["_date", date], &change.url));
 
     // Not the dated link: two elements can share a URL, so a reader keying
     // on the guid would drop one. Host-free too, or a reader that once saw
@@ -498,16 +494,14 @@ mod tests {
     }
 
     #[test]
-    fn a_removal_with_no_earlier_change_keeps_its_own_version() {
+    fn a_removal_with_no_earlier_change_has_no_link() {
         let item = build(
             "https://example.com",
             &section(vec![3], Some("Section 1-101")),
         );
 
-        assert_eq!(
-            item.link(),
-            Some("https://example.com/_date/2024-03-15/us/dc/council/code/1-101")
-        );
+        // The version that removed it answers 404, and no other served it.
+        assert_eq!(item.link(), None);
     }
 
     #[test]
@@ -574,26 +568,6 @@ mod tests {
                 .guid()
                 .map(rss::Guid::is_permalink),
             Some(false)
-        );
-    }
-
-    #[test]
-    fn an_element_addressed_as_a_fragment_keeps_it_in_its_links() {
-        let change = ElementChange::new(
-            "2021-01-28".to_owned(),
-            "Charter|IV|".to_owned(),
-            "/us/nsn/mohican/council/charter#IV".to_owned(),
-            Some("ARTICLE IV".to_owned()),
-            vec![2],
-            None,
-            vec![],
-        );
-
-        let item = build("https://example.com", &change);
-
-        assert_eq!(
-            item.link(),
-            Some("https://example.com/_date/2021-01-28/us/nsn/mohican/council/charter#IV")
         );
     }
 

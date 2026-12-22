@@ -87,12 +87,12 @@ pub fn register_app<
         )
         .app_data(web::Data::new(state.clone()));
 
-    let internal_data_state: Arc<dyn Global> = Arc::new(state.clone());
+    let redirects_data_state: Arc<dyn Global> = Arc::new(state.clone());
     app = app
         .service(
             web::resource("/_internal/redirects/refresh").route(web::post().to(redirects::refresh)),
         )
-        .app_data(web::Data::new(internal_data_state));
+        .app_data(web::Data::new(redirects_data_state));
 
     app = app
         .service(

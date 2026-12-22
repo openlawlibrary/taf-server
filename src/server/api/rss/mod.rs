@@ -44,6 +44,9 @@ const UNAVAILABLE_BODY: &str = "Feed unavailable.";
 /// `atom:link` connects the pages.
 const PAGE_SIZE: usize = 20;
 
+/// The most changes of the newest version the first page holds.
+const FIRST_PAGE_CAP: usize = 50;
+
 /// Handler for the `.rss` feed endpoint.
 #[tracing::instrument(skip(req, data))]
 pub async fn feed(
@@ -107,10 +110,24 @@ async fn fetch_feed_body(
         return (StatusCode::NOT_FOUND, UNAVAILABLE_BODY.to_owned());
     };
 
-    let counts = match element_change::Manager::count_changes_under_url(
+    let scope = match element_change::Manager::scope_of_url(db, url, fonds).await {
+        Ok(scope) if scope.is_empty() => {
+            tracing::warn!("Nothing recorded at '{url}' in fonds: {fonds}");
+            return (StatusCode::NOT_FOUND, UNAVAILABLE_BODY.to_owned());
+        }
+        Ok(scope) => scope,
+        Err(err) => {
+            tracing::error!(error = %err, "Could not look up '{url}' in fonds: {fonds}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                UNAVAILABLE_BODY.to_owned(),
+            );
+        }
+    };
+
+    let counts = match element_change::Manager::count_changes_in_scope(
         db,
-        url,
-        fonds,
+        &scope,
         &current_publication.id,
     )
     .await
@@ -128,26 +145,7 @@ async fn fetch_feed_body(
         }
     };
 
-    if counts.total == 0 {
-        match element_change::Manager::url_exists(db, url, fonds).await {
-            // An empty feed, not a 404: readers drop a feed that 404s, and
-            // a new publication would otherwise end a working subscription.
-            Ok(true) => tracing::debug!("No changes found under '{url}' in fonds: {fonds}"),
-            Ok(false) => {
-                tracing::warn!("Nothing recorded at '{url}' in fonds: {fonds}");
-                return (StatusCode::NOT_FOUND, UNAVAILABLE_BODY.to_owned());
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "Could not look up '{url}' in fonds: {fonds}");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    UNAVAILABLE_BODY.to_owned(),
-                );
-            }
-        }
-    }
-
-    let pages = paging::pages(counts, PAGE_SIZE);
+    let pages = paging::pages(counts, PAGE_SIZE, FIRST_PAGE_CAP);
     let total_pages = pages.len();
     let Some(window) = pages.get(page - 1) else {
         tracing::warn!(
@@ -156,10 +154,9 @@ async fn fetch_feed_body(
         return (StatusCode::NOT_FOUND, UNAVAILABLE_BODY.to_owned());
     };
 
-    let changes = match element_change::Manager::find_changes_under_url(
+    let changes = match element_change::Manager::find_changes_in_scope(
         db,
-        url,
-        fonds,
+        &scope,
         &current_publication.id,
         window.limit,
         window.offset,

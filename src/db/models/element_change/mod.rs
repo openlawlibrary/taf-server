@@ -7,50 +7,63 @@
 //! One row is one element in one version, not one status: a document added
 //! and made effective on one day is one event.
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 
 pub mod manager;
 
 /// Trait that reads the changes recorded at a URL and below it.
 #[async_trait]
 pub trait Manager {
-    /// How many changes [`Manager::find_changes_under_url`] would return for
-    /// `url` and below it, and how many of them are in the newest version.
+    /// What a feed of `url` covers. Empty if the archive holds no collection
+    /// and no element at `url`.
     ///
     /// # Errors
     /// Errors if the connection to the database fails.
-    async fn count_changes_under_url(
+    async fn scope_of_url(&self, url: &str, fonds: &str) -> anyhow::Result<FeedScope>;
+
+    /// How many changes [`Manager::find_changes_in_scope`] would return, and
+    /// how many of them are in the newest version.
+    ///
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn count_changes_in_scope(
         &self,
-        url: &str,
-        fonds: &str,
+        scope: &FeedScope,
         publication_id: &str,
     ) -> anyhow::Result<ChangeCounts>;
 
-    /// Whether the archive holds anything at `url` or below it, in any
-    /// publication. A quiet path and an unknown one are different answers.
+    /// One page of the changes in `scope`, newest version first, then by URL.
     ///
     /// # Errors
     /// Errors if the connection to the database fails.
-    async fn url_exists(&self, url: &str, fonds: &str) -> anyhow::Result<bool>;
-
-    /// One page of the changes recorded for `url` and below it, newest
-    /// version first, then by URL. `/code` matches `/code`, `/code/1-101` and
-    /// `/code#IV`, but not `/code-of-conduct`.
-    ///
-    /// # Errors
-    /// Errors if the connection to the database fails.
-    async fn find_changes_under_url(
+    async fn find_changes_in_scope(
         &self,
-        url: &str,
-        fonds: &str,
+        scope: &FeedScope,
         publication_id: &str,
         limit: usize,
         offset: usize,
     ) -> anyhow::Result<Vec<ElementChange>>;
 }
 
+/// Every collection and element a feed covers, by materialized path.
+#[derive(Debug)]
+pub struct FeedScope {
+    /// The collection at the URL and every collection below it.
+    pub library_mpaths: Vec<String>,
+    /// The documents in those collections, or else the elements at the URL,
+    /// with every element below them.
+    pub doc_mpaths: Vec<String>,
+}
+
+impl FeedScope {
+    /// True if the archive holds nothing at the URL.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.library_mpaths.is_empty() && self.doc_mpaths.is_empty()
+    }
+}
+
 /// How many changes a feed holds, and how many are in its newest version.
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct ChangeCounts {
     /// Every change recorded at the URL and below it.
     pub total: usize,
@@ -59,7 +72,7 @@ pub struct ChangeCounts {
 }
 
 /// What happened to one element of a document in one version.
-#[derive(Deserialize, Serialize, Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ElementChange {
     /// The codified date of the version of the change, in `%Y-%m-%d` format.
     pub codified_date: String,
@@ -94,6 +107,7 @@ pub struct ElementChange {
 
 impl ElementChange {
     /// Create a new element change.
+    #[cfg(test)]
     #[must_use]
     pub const fn new(
         codified_date: String,
@@ -118,6 +132,7 @@ impl ElementChange {
     }
 
     /// Returns a copy of this change, marked as a change to a collection.
+    #[cfg(test)]
     #[must_use]
     pub fn as_collection(self) -> Self {
         Self {

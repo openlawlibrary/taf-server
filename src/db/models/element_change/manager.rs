@@ -1,7 +1,7 @@
 //! Manager for the read-only view of the element changes.
 use async_trait::async_trait;
 
-use super::{ChangeCounts, ElementChange};
+use super::{ChangeCounts, ElementChange, FeedScope};
 use crate::db::{DatabaseConnection, DatabaseKind};
 use sqlx::QueryBuilder;
 use std::collections::BTreeMap;
@@ -10,42 +10,76 @@ use std::collections::BTreeMap;
 /// Separator, which a build reason, an RDF token, cannot contain.
 const BUILD_REASON_SEPARATOR: char = '\u{1f}';
 
-/// The number of changes at one URL and below it, and how many of them are
-/// in the newest version. Counts the rows [`FIND_CHANGES_UNDER_URL`] returns
-/// and filters them the same way: change one, and change the other with it.
+/// The mpath of the collection at a URL. `$1` is the fonds and `$2` the URL.
+const LIBRARY_AT_URL: &str = "
+    SELECT mpath FROM library
+    WHERE fonds = $1 AND url = $2
+";
+
+/// The collection at `$2` and every collection below it, by mpath. `$1` is
+/// the fonds.
+const LIBRARIES_UNDER: &str = "
+    SELECT mpath FROM library
+    WHERE fonds = $1 AND substr(mpath, 1, length($2)) = $2
+";
+
+/// The root of each document in a collection or in one below it: a root's
+/// mpath has one segment, and its URL is below the URL of such a collection.
+/// `$1` is the fonds and `$2` the mpath of the collection.
+const DOCUMENTS_IN_LIBRARY: &str = "
+    SELECT DISTINCT de.doc_mpath
+    FROM library lib
+    JOIN document_element de
+        ON de.fonds = lib.fonds
+        AND substr(de.url, 1, length(rtrim(lib.url, '/')) + 1) = rtrim(lib.url, '/') || '/'
+    WHERE lib.fonds = $1
+        AND substr(lib.mpath, 1, length($2)) = $2
+        AND instr(de.doc_mpath, '|') = length(de.doc_mpath)
+";
+
+/// The mpath of each element at a URL. `$1` is the fonds and `$2` the URL.
+const ELEMENTS_AT_URL: &str = "
+    SELECT doc_mpath FROM document_element
+    WHERE fonds = $1 AND url = $2
+";
+
+/// Each element whose mpath starts with one of `$1`, a JSON array, them
+/// included. An mpath ends in `|`, so those that start with it sort from it
+/// up to it with `}`, the next byte, for that `|`.
+const DOC_MPATHS_UNDER: &str = "
+    SELECT DISTINCT de.doc_mpath
+    FROM json_each($1) initial
+    CROSS JOIN document_element de
+        ON de.doc_mpath >= initial.value
+        AND de.doc_mpath < substr(initial.value, 1, length(initial.value) - 1) || '}'
+";
+
+/// The number of changes in a [`FeedScope`], and how many of them are in the
+/// newest version. Counts the rows [`FIND_CHANGES_IN_SCOPE`] returns and
+/// filters them the same way: change one, and change the other with it.
 ///
-/// `$1` is the publication id. `$2` is the fonds. `$3` is the requested URL.
-/// `$4` to `$7` are the two half-open ranges of the URLs below it.
-const COUNT_CHANGES_UNDER_URL: &str = "
+/// `$1` is the publication id; `$2` and `$3` are the scope's document and
+/// collection mpaths, as JSON arrays.
+const COUNT_CHANGES_IN_SCOPE: &str = "
     WITH changes AS (
-    SELECT pv.version AS codified_date, dc.doc_mpath AS mpath
+    SELECT pv.version AS codified_date
     FROM document_change dc
     JOIN publication_has_publication_versions phpv
         ON dc.publication_version_id = phpv.publication_version_id
     JOIN publication_version pv
         ON phpv.publication_version_id = pv.id
-    JOIN document_element de
-        ON de.doc_mpath = dc.doc_mpath
     WHERE phpv.publication_id = $1
-        AND de.fonds = $2
-        AND (de.url = $3
-             OR (de.url >= $4 AND de.url < $5)
-             OR (de.url >= $6 AND de.url < $7))
+        AND dc.doc_mpath IN (SELECT value FROM json_each($2))
     GROUP BY dc.publication_version_id, dc.doc_mpath
     UNION ALL
-    SELECT pv.version AS codified_date, lc.library_mpath AS mpath
+    SELECT pv.version AS codified_date
     FROM library_change lc
     JOIN publication_has_publication_versions phpv
         ON lc.publication_version_id = phpv.publication_version_id
     JOIN publication_version pv
         ON phpv.publication_version_id = pv.id
-    JOIN library lib
-        ON lib.mpath = lc.library_mpath
     WHERE phpv.publication_id = $1
-        AND lib.fonds = $2
-        AND (lib.url = $3
-             OR (lib.url >= $4 AND lib.url < $5)
-             OR (lib.url >= $6 AND lib.url < $7))
+        AND lc.library_mpath IN (SELECT value FROM json_each($3))
         AND (CAST(lc.status AS INTEGER) = 0 OR NOT EXISTS (
             SELECT 1
             FROM changed_library_document cld
@@ -62,58 +96,47 @@ const COUNT_CHANGES_UNDER_URL: &str = "
     FROM changes
 ";
 
-/// Whether the archive holds an element or a collection at one URL or below
-/// it, in any publication.
-///
-/// `$1` is the fonds. `$2` is the requested URL. `$3` to `$6` are the two
-/// half-open ranges of the URLs below it.
-const EXISTS_UNDER_URL: &str = "
-    SELECT EXISTS (
-        SELECT 1 FROM document_element de
-        WHERE de.fonds = $1
-            AND (de.url = $2
-                 OR (de.url >= $3 AND de.url < $4)
-                 OR (de.url >= $5 AND de.url < $6))
-        UNION ALL
-        SELECT 1 FROM library lib
-        WHERE lib.fonds = $1
-            AND (lib.url = $2
-                 OR (lib.url >= $3 AND lib.url < $4)
-                 OR (lib.url >= $5 AND lib.url < $6))
-        LIMIT 1
-    )
-";
-
-/// One page of the changes recorded at one URL and below it, newest version
-/// first, then by URL, then by materialized path. `is_collection` tells the
-/// two streams apart.
+/// One page of the changes in a [`FeedScope`], newest version first, then by
+/// URL, then by materialized path. `is_collection` tells the two streams
+/// apart.
 ///
 /// The last sort key fixes the order of two elements that share a URL, so a
 /// row cannot move between pages across requests.
 ///
 /// Each stream is grouped by element and version, so an element added and
 /// made effective on one date is one row with two statuses. `MAX` takes the
-/// note, which every row of a group shares, and `group_concat` joins the
-/// build reasons for the code below to divide again.
+/// note, which every row of a group shares.
 ///
 /// A collection row that only repeats a document below it is dropped:
 /// `changed_library_document` links the two. A row that adds the collection
 /// stays, because no document below it reports that.
 ///
-/// `$1` to `$7` are as in [`COUNT_CHANGES_UNDER_URL`]. `$8` is the
-/// limit and `$9` the offset.
-const FIND_CHANGES_UNDER_URL: &str = "
-    SELECT codified_date, doc_mpath, url, title, statuses, change_reason,
-           build_reasons, is_collection
+/// The page is cut before the titles and build reasons are read, so they
+/// are read for its rows only.
+///
+/// `$1` to `$3` are as in [`COUNT_CHANGES_IN_SCOPE`]. `$4` is the limit and
+/// `$5` the offset.
+const FIND_CHANGES_IN_SCOPE: &str = "
+    SELECT
+        page.codified_date AS codified_date,
+        page.doc_mpath AS doc_mpath,
+        page.url AS url,
+        et.title AS title,
+        page.statuses AS statuses,
+        page.change_reason AS change_reason,
+        (SELECT group_concat(dbr.reason, char(31))
+         FROM document_build_reason dbr
+         WHERE dbr.publication_version_id = page.publication_version_id
+            AND dbr.doc_mpath = page.doc_mpath) AS build_reasons,
+        page.is_collection AS is_collection
     FROM (
     SELECT
         pv.version AS codified_date,
+        dc.publication_version_id AS publication_version_id,
         dc.doc_mpath AS doc_mpath,
         de.url AS url,
-        et.title AS title,
         group_concat(dc.status) AS statuses,
         MAX(dc.change_reason) AS change_reason,
-        group_concat(dbr.reason, char(31)) AS build_reasons,
         0 AS is_collection
     FROM document_change dc
     JOIN publication_has_publication_versions phpv
@@ -122,27 +145,17 @@ const FIND_CHANGES_UNDER_URL: &str = "
         ON phpv.publication_version_id = pv.id
     JOIN document_element de
         ON de.doc_mpath = dc.doc_mpath
-    LEFT JOIN element_title et
-        ON et.publication_version_id = dc.publication_version_id
-        AND et.url = de.url
-    LEFT JOIN document_build_reason dbr
-        ON dbr.publication_version_id = dc.publication_version_id
-        AND dbr.doc_mpath = dc.doc_mpath
     WHERE phpv.publication_id = $1
-        AND de.fonds = $2
-        AND (de.url = $3
-             OR (de.url >= $4 AND de.url < $5)
-             OR (de.url >= $6 AND de.url < $7))
+        AND dc.doc_mpath IN (SELECT value FROM json_each($2))
     GROUP BY dc.publication_version_id, dc.doc_mpath
     UNION ALL
     SELECT
         pv.version AS codified_date,
+        lc.publication_version_id AS publication_version_id,
         lc.library_mpath AS doc_mpath,
         lib.url AS url,
-        et.title AS title,
         group_concat(lc.status) AS statuses,
         NULL AS change_reason,
-        NULL AS build_reasons,
         1 AS is_collection
     FROM library_change lc
     JOIN publication_has_publication_versions phpv
@@ -151,14 +164,8 @@ const FIND_CHANGES_UNDER_URL: &str = "
         ON phpv.publication_version_id = pv.id
     JOIN library lib
         ON lib.mpath = lc.library_mpath
-    LEFT JOIN element_title et
-        ON et.publication_version_id = lc.publication_version_id
-        AND et.url = lib.url
     WHERE phpv.publication_id = $1
-        AND lib.fonds = $2
-        AND (lib.url = $3
-             OR (lib.url >= $4 AND lib.url < $5)
-             OR (lib.url >= $6 AND lib.url < $7))
+        AND lc.library_mpath IN (SELECT value FROM json_each($3))
         AND (CAST(lc.status AS INTEGER) = 0 OR NOT EXISTS (
             SELECT 1
             FROM changed_library_document cld
@@ -168,41 +175,14 @@ const FIND_CHANGES_UNDER_URL: &str = "
                 AND dc2.publication_version_id = lc.publication_version_id
         ))
     GROUP BY lc.publication_version_id, lc.library_mpath
-    )
     ORDER BY codified_date DESC, url ASC, doc_mpath ASC
-    LIMIT $8 OFFSET $9
+    LIMIT $4 OFFSET $5
+    ) page
+    LEFT JOIN element_title et
+        ON et.publication_version_id = page.publication_version_id
+        AND et.url = page.url
+    ORDER BY page.codified_date DESC, page.url ASC, page.doc_mpath ASC
 ";
-
-/// The URL ranges that hold all the elements below one URL.
-///
-/// A part of a document has either its own path (`/code/23.24.020`) or a
-/// fragment of the document that holds it (`/charter#IV`). A feed covers
-/// both, so each form has its own half-open range.
-struct DescendantBounds {
-    /// The first URL of the `{url}#...` range: elements in the document.
-    fragment_start: String,
-    /// The URL after the last of that range.
-    fragment_end: String,
-    /// The first URL of the `{url}/...` range: paths below the document.
-    segment_start: String,
-    /// The URL after the last of that range.
-    segment_end: String,
-}
-
-/// The two half-open ranges of the URLs below `url`.
-///
-/// `SQLite` compares text by bytes, and the byte after `#` is `$`, after `/`
-/// is `0`. Better than a `LIKE` prefix: no `%` or `_` in a URL is read as a
-/// wildcard, and one range from `#` to `0` would hold `/code-of-conduct`.
-fn descendant_url_bounds(url: &str) -> DescendantBounds {
-    let trimmed = url.trim_end_matches('/');
-    DescendantBounds {
-        fragment_start: format!("{trimmed}#"),
-        fragment_end: format!("{trimmed}$"),
-        segment_start: format!("{trimmed}/"),
-        segment_end: format!("{trimmed}0"),
-    }
-}
 
 /// One row of the query, with its build reasons still joined into one.
 #[derive(sqlx::FromRow)]
@@ -215,9 +195,9 @@ struct ElementChangeRow {
     url: String,
     /// The title of the element in this version, if the library recorded one.
     title: Option<String>,
-    /// Each status in this version, comma-separated by `group_concat`, and
-    /// repeated where a joined table multiplies the rows. `None` only if
-    /// every status in the group is NULL, which the ingest never writes.
+    /// Each status in this version, comma-separated by `group_concat`, in no
+    /// set order. `None` only if every status in the group is NULL, which the
+    /// ingest never writes.
     statuses: Option<String>,
     /// The reason recorded for the change, if there is one.
     change_reason: Option<String>,
@@ -263,25 +243,66 @@ impl From<ElementChangeRow> for ElementChange {
 #[async_trait]
 impl super::Manager for DatabaseConnection {
     /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn scope_of_url(&self, url: &str, fonds: &str) -> anyhow::Result<FeedScope> {
+        match self.kind {
+            DatabaseKind::Sqlite => {
+                let mut connection = self.pool.acquire().await?;
+                let library_mpath = sqlx::query_scalar::<_, String>(LIBRARY_AT_URL)
+                    .bind(fonds)
+                    .bind(url)
+                    .fetch_optional(&mut *connection)
+                    .await?;
+                let (library_mpaths, initial) = match library_mpath.as_deref() {
+                    Some(mpath) => (
+                        sqlx::query_scalar::<_, String>(LIBRARIES_UNDER)
+                            .bind(fonds)
+                            .bind(mpath)
+                            .fetch_all(&mut *connection)
+                            .await?,
+                        sqlx::query_scalar::<_, String>(DOCUMENTS_IN_LIBRARY)
+                            .bind(fonds)
+                            .bind(mpath)
+                            .fetch_all(&mut *connection)
+                            .await?,
+                    ),
+                    None => (
+                        Vec::new(),
+                        sqlx::query_scalar::<_, String>(ELEMENTS_AT_URL)
+                            .bind(fonds)
+                            .bind(url)
+                            .fetch_all(&mut *connection)
+                            .await?,
+                    ),
+                };
+                let doc_mpaths = sqlx::query_scalar::<_, String>(DOC_MPATHS_UNDER)
+                    .bind(serde_json::to_string(&initial)?)
+                    .fetch_all(&mut *connection)
+                    .await?;
+                Ok(FeedScope {
+                    library_mpaths,
+                    doc_mpaths,
+                })
+            }
+        }
+    }
+
+    /// # Errors
     /// Errors if the connection fails, or a count exceeds a `usize`.
-    async fn count_changes_under_url(
+    async fn count_changes_in_scope(
         &self,
-        url: &str,
-        fonds: &str,
+        scope: &FeedScope,
         publication_id: &str,
     ) -> anyhow::Result<ChangeCounts> {
-        let bounds = descendant_url_bounds(url);
+        let doc_mpaths = serde_json::to_string(&scope.doc_mpaths)?;
+        let library_mpaths = serde_json::to_string(&scope.library_mpaths)?;
         let row = match self.kind {
             DatabaseKind::Sqlite => {
                 let mut connection = self.pool.acquire().await?;
-                sqlx::query_as::<_, (i64, i64)>(COUNT_CHANGES_UNDER_URL)
+                sqlx::query_as::<_, (i64, i64)>(COUNT_CHANGES_IN_SCOPE)
                     .bind(publication_id)
-                    .bind(fonds)
-                    .bind(url)
-                    .bind(bounds.fragment_start)
-                    .bind(bounds.fragment_end)
-                    .bind(bounds.segment_start)
-                    .bind(bounds.segment_end)
+                    .bind(doc_mpaths)
+                    .bind(library_mpaths)
                     .fetch_one(&mut *connection)
                     .await?
             }
@@ -292,56 +313,28 @@ impl super::Manager for DatabaseConnection {
         })
     }
 
-    /// Whether the archive holds anything at `url` or below it.
-    ///
-    /// # Errors
-    /// Errors if the connection to the database fails.
-    async fn url_exists(&self, url: &str, fonds: &str) -> anyhow::Result<bool> {
-        let bounds = descendant_url_bounds(url);
-        let found = match self.kind {
-            DatabaseKind::Sqlite => {
-                let mut connection = self.pool.acquire().await?;
-                sqlx::query_as::<_, (i64,)>(EXISTS_UNDER_URL)
-                    .bind(fonds)
-                    .bind(url)
-                    .bind(bounds.fragment_start)
-                    .bind(bounds.fragment_end)
-                    .bind(bounds.segment_start)
-                    .bind(bounds.segment_end)
-                    .fetch_one(&mut *connection)
-                    .await?
-            }
-        };
-        Ok(found.0 != 0)
-    }
-
-    /// One page of the changes recorded for `url` and for each path below
-    /// it, grouped by version and element, with each document's build
-    /// reasons in one column.
+    /// One page of the changes in `scope`, grouped by version and element,
+    /// with each document's build reasons in one column.
     ///
     /// # Errors
     /// Errors if the connection to the database fails, or if `limit` or
     /// `offset` is too large for the integer type of the database.
-    async fn find_changes_under_url(
+    async fn find_changes_in_scope(
         &self,
-        url: &str,
-        fonds: &str,
+        scope: &FeedScope,
         publication_id: &str,
         limit: usize,
         offset: usize,
     ) -> anyhow::Result<Vec<ElementChange>> {
-        let bounds = descendant_url_bounds(url);
+        let doc_mpaths = serde_json::to_string(&scope.doc_mpaths)?;
+        let library_mpaths = serde_json::to_string(&scope.library_mpaths)?;
         let rows = match self.kind {
             DatabaseKind::Sqlite => {
                 let mut connection = self.pool.acquire().await?;
-                sqlx::query_as::<_, ElementChangeRow>(FIND_CHANGES_UNDER_URL)
+                sqlx::query_as::<_, ElementChangeRow>(FIND_CHANGES_IN_SCOPE)
                     .bind(publication_id)
-                    .bind(fonds)
-                    .bind(url)
-                    .bind(bounds.fragment_start)
-                    .bind(bounds.fragment_end)
-                    .bind(bounds.segment_start)
-                    .bind(bounds.segment_end)
+                    .bind(doc_mpaths)
+                    .bind(library_mpaths)
                     .bind(i64::try_from(limit)?)
                     .bind(i64::try_from(offset)?)
                     .fetch_all(&mut *connection)
@@ -460,7 +453,7 @@ async fn dates_for_mpaths(
 #[cfg(test)]
 #[expect(clippy::inline_modules, reason = "tests")]
 mod tests {
-    use super::{descendant_url_bounds, DescendantBounds, ElementChange, ElementChangeRow};
+    use super::{ElementChange, ElementChangeRow};
 
     /// A row that holds only the build reason column for the test.
     fn row_with_build_reasons(build_reasons: Option<&str>) -> ElementChangeRow {
@@ -474,69 +467,6 @@ mod tests {
             build_reasons: build_reasons.map(ToOwned::to_owned),
             is_collection: 0,
         }
-    }
-
-    /// True if `url` is in one of the two ranges of `bounds`.
-    fn is_within(bounds: &DescendantBounds, url: &str) -> bool {
-        (url >= bounds.fragment_start.as_str() && url < bounds.fragment_end.as_str())
-            || (url >= bounds.segment_start.as_str() && url < bounds.segment_end.as_str())
-    }
-
-    #[test]
-    fn descendant_bounds_cover_paths_nested_below_the_url() {
-        let bounds = descendant_url_bounds("/code");
-
-        assert!(is_within(&bounds, "/code/23.24.020"));
-        assert!(is_within(&bounds, "/code/title-1/1-101"));
-    }
-
-    #[test]
-    fn descendant_bounds_cover_elements_addressed_as_fragments() {
-        // A library addresses the parts of a document either way, so the
-        // articles of `/council/charter` are `/council/charter#IV`.
-        let bounds = descendant_url_bounds("/council/charter");
-
-        assert!(is_within(&bounds, "/council/charter#IV"));
-        assert!(is_within(&bounds, "/council/charter#attachments/law/1.1"));
-    }
-
-    #[test]
-    fn descendant_bounds_exclude_siblings_that_merely_start_the_same_way() {
-        let bounds = descendant_url_bounds("/code");
-
-        assert!(!is_within(&bounds, "/code-of-conduct"));
-        assert!(!is_within(&bounds, "/codex/1-101"));
-        assert!(!is_within(&bounds, "/code.html"));
-        assert!(!is_within(&bounds, "/code%20old"));
-        // The requested path itself is matched by equality, not by a range.
-        assert!(!is_within(&bounds, "/code"));
-    }
-
-    #[test]
-    fn descendant_bounds_of_the_fonds_root_cover_every_path() {
-        let bounds = descendant_url_bounds("/");
-
-        assert!(is_within(&bounds, "/us/dc/council/code/1-101"));
-    }
-
-    #[test]
-    fn descendant_bounds_ignore_a_trailing_separator() {
-        let with_slash = descendant_url_bounds("/code/");
-        let without = descendant_url_bounds("/code");
-
-        assert_eq!(with_slash.segment_start, without.segment_start);
-        assert_eq!(with_slash.segment_end, without.segment_end);
-        assert_eq!(with_slash.fragment_start, without.fragment_start);
-        assert_eq!(with_slash.fragment_end, without.fragment_end);
-    }
-
-    #[test]
-    fn descendant_bounds_treat_like_wildcards_as_ordinary_characters() {
-        let bounds = descendant_url_bounds("/code_1");
-
-        assert!(is_within(&bounds, "/code_1/a"));
-        assert!(is_within(&bounds, "/code_1#a"));
-        assert!(!is_within(&bounds, "/codex1/a"));
     }
 
     #[test]

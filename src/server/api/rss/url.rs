@@ -133,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn element_link_encodes_a_path_without_a_fragment_as_before() {
+    fn element_link_joins_a_path_below_the_prefix() {
         let link = element_link(
             "https://example.com",
             &["_date", "2024-03-15"],
