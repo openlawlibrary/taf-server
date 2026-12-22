@@ -252,7 +252,7 @@ fn format_date(date: &str) -> String {
 }
 
 /// Clean the url path by removing the trailing slash.
-fn clean_url_path(path: &str) -> String {
+pub(in crate::server::api) fn clean_url_path(path: &str) -> String {
     let mut url = String::from('/');
     let url_parts = clean_path(path);
     url.push_str(&url_parts);

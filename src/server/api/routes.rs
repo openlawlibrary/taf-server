@@ -18,6 +18,7 @@ use actix_web::{
 use super::archive::get_blob;
 use super::date::date;
 use super::internal::redirects;
+use super::rss::feed as rss_feed;
 use super::{serve::serve, state::Global, versions::versions};
 
 /// Name of the header to guard current documents
@@ -132,6 +133,14 @@ pub fn register_app<
                         .route(web::get().to(date))
                         .route(web::head().to(date)),
                 ),
+        )
+        .app_data(web::Data::new(state.clone()));
+
+    app = app
+        .service(
+            web::resource("/{path:.*}.rss")
+                .route(web::get().to(rss_feed))
+                .route(web::head().to(rss_feed)),
         )
         .app_data(web::Data::new(state.clone()));
 

@@ -9,10 +9,14 @@ pub mod changed_library_document;
 pub mod data_repo_commits;
 /// module for interacting with the `document` table.
 pub mod document;
+/// module for interacting with the `document_build_reason` table.
+pub mod document_build_reason;
 /// module for interacting with the `document_change` table.
 pub mod document_change;
 /// module for interacting with the `document_element` table.
 pub mod document_element;
+/// module for reading the changes recorded under a url.
+pub mod element_change;
 /// module for interacting with the `element_title` table.
 pub mod element_title;
 /// module for interacting with the `fonds` table.

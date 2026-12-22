@@ -15,6 +15,7 @@ pub mod oll {
         DocumentVersion,
         docId,
         codifiedDate,
+        buildReason,
         lastValidPublication,
         lastValidCodifiedDate,
         hasChanges,
