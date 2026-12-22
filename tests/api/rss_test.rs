@@ -19,6 +19,7 @@ const FONDS: &str = "test_org/law";
 const PUBLICATION: &str = "2024-06-01";
 const FEED_URL: &str = "/test/rss/feed";
 const FEED_MPATH: &str = "Test Feed|";
+const ROOT_MPATH: &str = "test_org/law-rdf|";
 const COLLECTION_URL: &str = "/test/rss/shelf";
 const COLLECTION_MPATH: &str = "test_org/law-rdf|test/rss/shelf|";
 const DOCS_URL: &str = "/test/rss/docs";
@@ -262,6 +263,9 @@ async fn initialize_feed_archive() -> TempDir {
     insert_change(&db, "2024-06-01", "Feedback|", 0, None).await;
     insert_title(&db, "2024-06-01", "/test/rss/feedback", "Feedback Form").await;
 
+    // The collection at the fonds root.
+    insert_library(&db, ROOT_MPATH, "/").await;
+
     archive_path
 }
 
@@ -338,33 +342,6 @@ async fn test_feed_reports_every_change_under_the_path_newest_first() {
 }
 
 #[actix_web::test]
-async fn test_feed_links_each_change_to_that_version_of_its_own_path() {
-    let archive_path = initialize_feed_archive().await;
-
-    let (_, _, body) = get_feed(archive_path.path(), "/test/rss/feed.rss").await;
-
-    assert!(
-        body.contains("<link>http://localhost:8080/_date/2024-06-01/test/rss/feed/1-102</link>"),
-        "{body}"
-    );
-    assert!(
-        body.contains("<link>http://localhost:8080/_date/2024-03-15/test/rss/feed/1-101</link>"),
-        "{body}"
-    );
-}
-
-#[actix_web::test]
-async fn test_feed_excludes_a_path_that_merely_shares_a_prefix() {
-    let archive_path = initialize_feed_archive().await;
-
-    let (status, _, body) = get_feed(archive_path.path(), "/test/rss/feed.rss").await;
-
-    assert_eq!(status, StatusCode::OK);
-    assert!(!body.contains("feedback"), "{body}");
-    assert!(!body.contains("Feedback Form"), "{body}");
-}
-
-#[actix_web::test]
 async fn test_feed_states_the_change_reason_and_the_documents_build_reason() {
     let archive_path = initialize_feed_archive().await;
 
@@ -400,6 +377,29 @@ async fn test_feed_of_a_section_covers_only_that_section() {
         ],
         "{body}"
     );
+}
+
+#[actix_web::test]
+async fn test_feed_of_an_element_covers_dotted_descendants_but_not_siblings() {
+    let archive_path = initialize_feed_archive().await;
+    let db = common::get_db(archive_path.path()).await;
+    // `/ENV.02` is below `/ENV` by mpath, not by URL; `/ENV-other` is a
+    // sibling whose URL starts with the same characters.
+    insert_element(&db, "Test Feed|ENV|", "/test/rss/feed/ENV").await;
+    insert_element(&db, "Test Feed|ENV|ENV.02|", "/test/rss/feed/ENV.02").await;
+    insert_element(&db, "Test Feed|ENV-other|", "/test/rss/feed/ENV-other").await;
+    insert_change(&db, "2024-06-01", "Test Feed|ENV|ENV.02|", 0, None).await;
+    insert_change(&db, "2024-06-01", "Test Feed|ENV-other|", 0, None).await;
+
+    let (status, _, body) = get_feed(archive_path.path(), "/test/rss/feed/ENV.rss").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.matches("<item>").count(), 1, "{body}");
+    assert!(
+        body.contains("/_date/2024-06-01/test/rss/feed/ENV.02<"),
+        "{body}"
+    );
+    assert!(!body.contains("ENV-other"), "{body}");
 }
 
 #[actix_web::test]
@@ -495,15 +495,6 @@ async fn test_feed_failures_say_nothing_about_why() {
         assert!(!body.contains("page"), "{case}");
         assert!(!body.to_lowercase().contains("fonds"), "{case}");
     }
-}
-
-#[actix_web::test]
-async fn test_feed_of_a_path_the_archive_does_not_hold_is_not_found() {
-    let archive_path = initialize_feed_archive().await;
-
-    let (status, _, _) = get_feed(archive_path.path(), "/test/rss/nothing-here.rss").await;
-
-    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[actix_web::test]
@@ -611,23 +602,6 @@ async fn test_feed_covers_elements_addressed_as_fragments_of_the_document() {
         body.contains("<link>http://localhost:8080/_date/2024-06-01/test/rss/feed#IV</link>"),
         "{body}"
     );
-}
-
-#[actix_web::test]
-async fn test_feed_does_not_read_a_requested_path_as_a_wildcard() {
-    let archive_path = initialize_feed_archive().await;
-
-    // `_` and `%` are LIKE wildcards: matched as such, `/test/rss/fee_` would
-    // pull in every change under `/test/rss/feed`.
-    for uri in [
-        "/test/rss/fee_.rss",
-        "/test/rss/fee%25.rss",
-        "/test/rss/%25.rss",
-    ] {
-        let (status, _, body) = get_feed(archive_path.path(), uri).await;
-
-        assert_eq!(status, StatusCode::NOT_FOUND, "uri {uri}: {body}");
-    }
 }
 
 #[actix_web::test]

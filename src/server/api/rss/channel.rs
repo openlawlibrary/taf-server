@@ -204,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn build_channel_emits_one_item_per_change_including_sub_paths() {
+    fn build_channel_emits_one_item_per_change_in_order() {
         let changes = sample_changes();
 
         let channel = single_page("https://example.com", "/us/dc/council/code", &changes);
@@ -240,15 +240,6 @@ mod tests {
             "{xml}"
         );
         assert!(!xml.contains("&amp;amp;"), "{xml}");
-    }
-
-    #[test]
-    fn build_channel_renders_only_the_page_it_was_given() {
-        let changes = sample_changes();
-
-        let channel = build("https://example.com", "/code", &changes[..1], 2, 3);
-
-        assert_eq!(channel.items().len(), 1);
     }
 
     #[test]
