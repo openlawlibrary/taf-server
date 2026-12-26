@@ -13,8 +13,6 @@ pub mod document;
 pub mod document_change;
 /// module for interacting with the `document_element` table.
 pub mod document_element;
-/// module for interacting with the `element_title` table.
-pub mod element_title;
 /// module for interacting with the `fonds` table.
 pub mod fonds;
 /// module for interacting with the `library` table.
@@ -31,5 +29,7 @@ pub mod publication_version;
 pub mod redirects;
 /// module for the document or library status utility.
 pub mod status;
+/// module for interacting with the `element_url`, `element_title` and `element_position` tables.
+pub mod toc;
 /// module for interacting with the `version` table.
 pub mod version;

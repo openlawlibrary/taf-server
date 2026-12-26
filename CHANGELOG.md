@@ -14,14 +14,24 @@ and this project adheres to a _modified_ form of _[Semantic Versioning][semver]_
   new `element_title` table, read from `dcterms:title` in the RDF repository. Keyed by
   publication version and url, so a title can be resolved as of any point in the archive's
   history rather than only its current value ([#151])
+- Store the table of contents of every HTML version, per publication, read from the
+  `index.json` files of the HTML repositories: every url in `element_url`, and the position of
+  each url under its parent in `element_position`, a row from the version it is first listed
+  there and from each version that changes its position, the last ending with `valid_until`
+  when it is removed or moved. Publications are read in parallel, and a publication is read
+  again only when its HTML commits change; a revoked publication's rows are deleted ([#154])
 
 ### Changed
+
+- `element_title` is read from the HTML `index.json` files instead of the RDF, with a row only
+  when a url's title changes within a publication ([#154])
 
 ### Fixed
 
 ### Removed
 
 [#151]: https://github.com/openlawlibrary/taf-server/pull/151
+[#154]: https://github.com/openlawlibrary/taf-server/pull/154
 
 ## [v0.8.1]
 
