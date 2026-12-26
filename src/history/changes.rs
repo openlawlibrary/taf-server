@@ -12,7 +12,6 @@ use crate::db::models::changed_library_document::{self, ChangedLibraryDocument};
 use crate::db::models::data_repo_commits::{self, DataRepoCommits};
 use crate::db::models::document_change::{self, DocumentChange};
 use crate::db::models::document_element::DocumentElement;
-use crate::db::models::element_title::{self, ElementTitle};
 use crate::db::models::library::{self, Library};
 use crate::db::models::library_change::{self, LibraryChange};
 use crate::db::models::publication::{self, Publication};
@@ -225,6 +224,8 @@ async fn process_fonds(
     for data_repo in data_repos {
         insert_commit_hashes_from_auth_repository(tx, fonds, data_repo).await?;
     }
+    // After the commit hashes: they give the version of each HTML commit.
+    super::toc::update(tx, name, archive_path).await?;
     Ok(())
 }
 
@@ -470,7 +471,6 @@ async fn insert_document_changes(
 ) -> anyhow::Result<()> {
     let mut document_elements_bulk: Vec<DocumentElement> = vec![];
     let mut document_changes_bulk: Vec<DocumentChange> = vec![];
-    let mut element_titles_bulk: Vec<ElementTitle> = vec![];
     for version in pub_document_versions {
         let codified_date =
             pub_graph.literal_from_triple_matching(Some(version), Some(oll::codifiedDate), None)?;
@@ -511,14 +511,6 @@ async fn insert_document_changes(
                 None,
             )?;
             let url = pub_graph.literal_from_triple_matching(Some(change), Some(oll::url), None)?;
-            let title = pub_graph
-                .literal_from_triple_matching(Some(change), Some(dcterms::title), None)
-                .ok();
-            element_titles_bulk.push(ElementTitle::new(
-                pub_version_hash.clone(),
-                url.clone(),
-                title,
-            ));
             document_elements_bulk.push(DocumentElement::new(
                 doc_mpath.clone(),
                 url.clone(),
@@ -553,7 +545,6 @@ async fn insert_document_changes(
     }
     document_element::TxManager::insert_bulk(tx, document_elements_bulk).await?;
     document_change::TxManager::insert_bulk(tx, document_changes_bulk).await?;
-    element_title::TxManager::insert_bulk(tx, element_titles_bulk).await?;
     Ok(())
 }
 
@@ -568,7 +559,6 @@ async fn insert_library_changes(
     let mut library_changes_bulk: Vec<LibraryChange> = vec![];
     let mut changed_library_document_bulk: Vec<ChangedLibraryDocument> = vec![];
     let mut library_bulk: Vec<Library> = vec![];
-    let mut element_titles_bulk: Vec<ElementTitle> = vec![];
     for version in pub_collection_versions {
         let codified_date =
             pub_graph.literal_from_triple_matching(Some(version), Some(oll::codifiedDate), None)?;
@@ -588,9 +578,6 @@ async fn insert_library_changes(
         let el_status =
             pub_graph.literal_from_triple_matching(Some(version), Some(oll::status), None)?;
         let library_status = Status::from_string(&el_status)?;
-        let title = pub_graph
-            .literal_from_triple_matching(Some(version), Some(dcterms::title), None)
-            .ok();
         library_bulk.push(Library::new(
             library_mpath.clone(),
             url.clone(),
@@ -601,11 +588,6 @@ async fn insert_library_changes(
             publication.name.clone(),
             codified_date,
             publication.fonds
-        ));
-        element_titles_bulk.push(ElementTitle::new(
-            pub_version_hash.clone(),
-            url.clone(),
-            title,
         ));
         library_changes_bulk.push(LibraryChange::new(
             pub_version_hash.clone(),
@@ -642,7 +624,6 @@ async fn insert_library_changes(
         }
     }
     library::TxManager::insert_bulk(tx, library_bulk).await?;
-    element_title::TxManager::insert_bulk(tx, element_titles_bulk).await?;
     library_change::TxManager::insert_bulk(tx, library_changes_bulk).await?;
     changed_library_document::TxManager::insert_bulk(tx, changed_library_document_bulk).await?;
     Ok(())

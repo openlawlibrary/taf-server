@@ -3075,6 +3075,7 @@ dependencies = [
  "criterion",
  "derive_more",
  "git2",
+ "indexmap",
  "just",
  "lazy_static",
  "md-5",

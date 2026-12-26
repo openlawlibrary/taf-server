@@ -3,3 +3,5 @@
 pub mod changes;
 // The rdf module contains helper functions that work with loading, parsing and querying the RDF graph using `sophia`.
 pub mod rdf;
+// The toc module reads the table of contents of every HTML version into the database.
+pub mod toc;
