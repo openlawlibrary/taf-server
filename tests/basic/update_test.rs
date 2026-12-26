@@ -89,6 +89,75 @@ fn commit_html_build(td: &TempDir, codified_date: &str) -> Oid {
     commit_files(td, AUTH, &[("targets/test_org/law-html", Some(&target))])
 }
 
+/// Point the auth repository's target file at `commit` of `law-html` for
+/// `codified_date` of publication `2021-04-23`.
+fn point_html_target(td: &TempDir, codified_date: &str, commit: &str) {
+    point_html_target_of(td, "2021-04-23", codified_date, commit);
+}
+
+/// Point the auth repository's target file at `commit` of `law-html` for
+/// `codified_date` of `publication`.
+fn point_html_target_of(td: &TempDir, publication: &str, codified_date: &str, commit: &str) {
+    let target = serde_json::json!({
+        "branch": format!("publication/{publication}"),
+        "build-date": codified_date,
+        "commit": commit,
+        "codified-date": codified_date,
+    });
+    let target = target.to_string();
+    commit_files(td, AUTH, &[("targets/test_org/law-html", Some(&target))]);
+}
+
+/// Commit a `law-html` build whose only table of contents is `index_json`
+/// and point the auth repository's target file at it.
+fn commit_toc_build(td: &TempDir, codified_date: &str, index_json: &str) {
+    let html_commit = commit_files(td, HTML, &[("index.json", Some(index_json))]);
+    point_html_target(td, codified_date, &html_commit.to_string());
+}
+
+/// An archive with publication `2021-04-23` whose `law-html` is historical.
+fn toc_archive() -> TempDir {
+    let td = new_archive();
+    make_html_historical(&td);
+    commit_publication(&td, "2021-04-23", &[]);
+    td
+}
+
+/// Run `sql` on the archive's database.
+fn execute(td: &TempDir, sql: &'static str) {
+    actix_web::rt::System::new().block_on(async {
+        let db = taf_server::db::init::connect(td.path()).await.unwrap();
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+        db.pool.close().await;
+    });
+}
+
+/// Titles of `url` as `version title` lines, oldest first.
+const TITLES: &str = "SELECT group_concat(t.version || ' ' || t.title, ', ') FROM \
+     (SELECT t.version, t.title FROM element_title t JOIN element_url u ON u.id = t.url_id \
+      WHERE u.url = ? ORDER BY t.version) t";
+
+/// Position rows of the children of `url` as `child@version=position`, with
+/// ` until version` on an ended row, by child and version.
+const ORDER: &str = "SELECT group_concat(o.row, ', ') FROM \
+     (SELECT c.url || '@' || p.version || '=' || p.position || COALESCE(' until ' || p.valid_until, '') AS row \
+      FROM element_position p JOIN element_url c ON c.id = p.url_id \
+      JOIN element_url parent ON parent.id = p.parent_url_id \
+      WHERE parent.url = ? ORDER BY c.url, p.version) o";
+
+fn text(td: &TempDir, sql: &'static str, bind: &str) -> String {
+    actix_web::rt::System::new().block_on(async {
+        let db = taf_server::db::init::connect(td.path()).await.unwrap();
+        let value: Option<String> = sqlx::query_scalar(sql)
+            .bind(bind)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        db.pool.close().await;
+        value.unwrap_or_default()
+    })
+}
+
 fn run_update(td: &TempDir) -> bool {
     taf_server::history::changes::insert(
         td.path().to_str().unwrap(),
@@ -246,4 +315,153 @@ fn test_update_where_redirects_changed_expect_only_current_redirects_stored() {
     assert_eq!(count(&td, from, "/b"), 0);
     assert_eq!(count(&td, from, "/a"), 1);
     assert_eq!(count(&td, to, "/new"), 1);
+}
+
+#[test]
+fn test_update_where_html_builds_expect_sparse_titles_and_a_position_row_per_child() {
+    let td = toc_archive();
+    commit_toc_build(
+        &td,
+        "2021-01-28",
+        r#"{"t": "Code", "p": "/", "c": [{"t": "A1", "p": "/a"}, {"t": "B", "p": "/b"}, {"t": "D", "p": "/d"}]}"#,
+    );
+    commit_toc_build(
+        &td,
+        "2021-06-01",
+        r#"{"t": "Code", "p": "/", "c": [{"t": "A2", "p": "/a"}, {"t": "D", "p": "/d"}]}"#,
+    );
+    commit_toc_build(
+        &td,
+        "2021-08-03",
+        r#"{"t": "Code", "p": "/", "c": [{"t": "A1", "p": "/a"}, {"t": "E", "p": "/e"}, {"t": "D", "p": "/d"}]}"#,
+    );
+    assert!(run_update(&td));
+
+    assert_eq!(
+        text(&td, TITLES, "/a"),
+        "2021-01-28 A1, 2021-06-01 A2, 2021-08-03 A1"
+    );
+    assert_eq!(text(&td, TITLES, "/d"), "2021-01-28 D");
+    assert_eq!(
+        text(&td, ORDER, "/"),
+        "/a@2021-01-28=0, /b@2021-01-28=1 until 2021-06-01, /d@2021-01-28=3, /e@2021-08-03=2"
+    );
+}
+
+#[test]
+fn test_update_where_html_build_swaps_children_expect_new_rows_from_that_version() {
+    let td = toc_archive();
+    commit_toc_build(
+        &td,
+        "2021-01-28",
+        r#"{"p": "/", "c": [{"p": "/a"}, {"p": "/b"}]}"#,
+    );
+    commit_toc_build(
+        &td,
+        "2021-08-03",
+        r#"{"p": "/", "c": [{"p": "/b"}, {"p": "/a"}]}"#,
+    );
+    assert!(run_update(&td));
+
+    assert_eq!(
+        text(&td, ORDER, "/"),
+        "/a@2021-01-28=0, /a@2021-08-03=1, /b@2021-01-28=1, /b@2021-08-03=0"
+    );
+}
+
+#[test]
+fn test_update_where_html_commits_unchanged_expect_toc_kept_until_next_build() {
+    let td = toc_archive();
+    commit_toc_build(&td, "2021-01-28", r#"{"t": "Code", "p": "/"}"#);
+    assert!(run_update(&td));
+    execute(&td, "DELETE FROM element_title");
+    assert!(run_update(&td));
+    assert_eq!(
+        text(&td, TITLES, "/"),
+        "",
+        "no new HTML commit: not read again"
+    );
+
+    commit_toc_build(&td, "2021-08-03", r#"{"t": "Code", "p": "/"}"#);
+    assert!(run_update(&td));
+    assert_eq!(
+        text(&td, TITLES, "/"),
+        "2021-01-28 Code",
+        "new HTML commit: read again"
+    );
+}
+
+#[test]
+fn test_update_where_html_commit_missing_expect_no_fingerprint_so_it_is_retried() {
+    let td = toc_archive();
+    commit_toc_build(&td, "2021-01-28", r#"{"t": "Code", "p": "/"}"#);
+    point_html_target(
+        &td,
+        "2021-08-03",
+        "0123456789abcdef0123456789abcdef01234567",
+    );
+    assert!(run_update(&td));
+
+    assert_eq!(text(&td, TITLES, "/"), "2021-01-28 Code");
+    let fingerprints =
+        "SELECT COUNT(*) FROM publication WHERE toc_fingerprint IS NOT NULL AND name = ?";
+    assert_eq!(count(&td, fingerprints, "2021-04-23"), 0);
+}
+
+/// Titles of publication `name`.
+const PUBLICATION_TITLES: &str = "SELECT COUNT(*) FROM element_title t \
+     JOIN publication p ON p.id = t.publication_id WHERE p.name = ?";
+
+#[test]
+fn test_update_where_new_html_build_in_one_publication_expect_only_it_read_again() {
+    let td = toc_archive();
+    commit_publication(&td, "2022-01-10", &[]);
+    commit_toc_build(&td, "2021-01-28", r#"{"t": "Old", "p": "/"}"#);
+    let commit = commit_files(
+        &td,
+        HTML,
+        &[("index.json", Some(r#"{"t": "Newer", "p": "/"}"#))],
+    );
+    point_html_target_of(&td, "2022-01-10", "2022-01-10", &commit.to_string());
+    assert!(run_update(&td));
+    assert_eq!(count(&td, PUBLICATION_TITLES, "2021-04-23"), 1);
+    assert_eq!(count(&td, PUBLICATION_TITLES, "2022-01-10"), 1);
+
+    execute(&td, "DELETE FROM element_title");
+    let commit = commit_files(
+        &td,
+        HTML,
+        &[("index.json", Some(r#"{"t": "Newest", "p": "/"}"#))],
+    );
+    point_html_target_of(&td, "2022-01-10", "2022-02-01", &commit.to_string());
+    assert!(run_update(&td));
+
+    assert_eq!(
+        count(&td, PUBLICATION_TITLES, "2021-04-23"),
+        0,
+        "unchanged: not read again"
+    );
+    assert_eq!(
+        count(&td, PUBLICATION_TITLES, "2022-01-10"),
+        2,
+        "new commit: read again"
+    );
+}
+
+#[test]
+fn test_update_where_publication_revoked_expect_its_toc_deleted() {
+    let td = toc_archive();
+    commit_toc_build(&td, "2021-01-28", r#"{"t": "Code", "p": "/"}"#);
+    assert!(run_update(&td));
+    assert_eq!(count(&td, PUBLICATION_TITLES, "2021-04-23"), 1);
+
+    commit_publication(&td, "2021-04-23-01", &[]);
+    assert!(run_update(&td));
+
+    assert_eq!(
+        publication_count(&td, "2021-04-23"),
+        0,
+        "revoked by the republication"
+    );
+    assert_eq!(count(&td, PUBLICATION_TITLES, "2021-04-23"), 0);
 }
