@@ -10,37 +10,34 @@ use std::collections::BTreeMap;
 /// Separator, which a build reason, an RDF token, cannot contain.
 const BUILD_REASON_SEPARATOR: char = '\u{1f}';
 
-/// The mpath of the collection at a URL. `$1` is the fonds and `$2` the URL.
-const LIBRARY_AT_URL: &str = "
-    SELECT mpath FROM library
-    WHERE fonds = $1 AND url = $2
-";
-
-/// The collection at `$2` and every collection below it, by mpath. `$1` is
-/// the fonds.
-const LIBRARIES_UNDER: &str = "
-    SELECT mpath FROM library
-    WHERE fonds = $1 AND substr(mpath, 1, length($2)) = $2
-";
-
-/// The root of each document in a collection or in one below it: a root's
-/// mpath has one segment, and its URL is below the URL of such a collection.
-/// `$1` is the fonds and `$2` the mpath of the collection.
-const DOCUMENTS_IN_LIBRARY: &str = "
-    SELECT DISTINCT de.doc_mpath
+/// The collections and elements at a URL and below it in a publication's
+/// table of contents, `is_collection` 1 for a collection. A url the table of
+/// contents does not hold still finds what is at it. Below means listed under
+/// it in any version, so a url that moved counts under each parent it had.
+/// `$1` is the fonds, `$2` the URL and `$3` the publication id.
+const AT_AND_BELOW_URL: &str = "
+    WITH RECURSIVE below(url_id) AS (
+        SELECT id FROM element_url WHERE fonds = $1 AND url = $2
+        UNION
+        SELECT p.url_id
+        FROM element_position p
+        JOIN below ON p.parent_url_id = below.url_id
+        WHERE p.publication_id = $3
+    ),
+    urls(url) AS (
+        SELECT $2
+        UNION
+        SELECT u.url FROM below JOIN element_url u ON u.id = below.url_id
+    )
+    SELECT 1 AS is_collection, lib.mpath AS mpath
     FROM library lib
-    JOIN document_element de
-        ON de.fonds = lib.fonds
-        AND substr(de.url, 1, length(rtrim(lib.url, '/')) + 1) = rtrim(lib.url, '/') || '/'
+    JOIN urls ON urls.url = lib.url
     WHERE lib.fonds = $1
-        AND substr(lib.mpath, 1, length($2)) = $2
-        AND instr(de.doc_mpath, '|') = length(de.doc_mpath)
-";
-
-/// The mpath of each element at a URL. `$1` is the fonds and `$2` the URL.
-const ELEMENTS_AT_URL: &str = "
-    SELECT doc_mpath FROM document_element
-    WHERE fonds = $1 AND url = $2
+    UNION ALL
+    SELECT 0 AS is_collection, de.doc_mpath AS mpath
+    FROM document_element de
+    JOIN urls ON urls.url = de.url
+    WHERE de.fonds = $1
 ";
 
 /// Each element whose mpath starts with one of `$1`, a JSON array, them
@@ -245,41 +242,49 @@ impl From<ElementChangeRow> for ElementChange {
     }
 }
 
+/// The mpaths no other of `mpaths` is above, sorted: an mpath is above each
+/// one that starts with it. [`DOC_MPATHS_UNDER`] finds the rest below them.
+fn topmost(mut mpaths: Vec<String>) -> Vec<String> {
+    mpaths.sort_unstable();
+    let mut tops: Vec<String> = Vec::new();
+    for mpath in mpaths {
+        if tops
+            .last()
+            .is_none_or(|top| !mpath.starts_with(top.as_str()))
+        {
+            tops.push(mpath);
+        }
+    }
+    tops
+}
+
 #[async_trait]
 impl super::Manager for DatabaseConnection {
     /// # Errors
     /// Errors if the connection to the database fails.
-    async fn scope_of_url(&self, url: &str, fonds: &str) -> anyhow::Result<FeedScope> {
+    async fn scope_of_url(
+        &self,
+        url: &str,
+        fonds: &str,
+        publication_id: &str,
+    ) -> anyhow::Result<FeedScope> {
         match self.kind {
             DatabaseKind::Sqlite => {
                 let mut connection = self.pool.acquire().await?;
-                let library_mpath = sqlx::query_scalar::<_, String>(LIBRARY_AT_URL)
+                let found = sqlx::query_as::<_, (i64, String)>(AT_AND_BELOW_URL)
                     .bind(fonds)
                     .bind(url)
-                    .fetch_optional(&mut *connection)
+                    .bind(publication_id)
+                    .fetch_all(&mut *connection)
                     .await?;
-                let (library_mpaths, initial) = match library_mpath.as_deref() {
-                    Some(mpath) => (
-                        sqlx::query_scalar::<_, String>(LIBRARIES_UNDER)
-                            .bind(fonds)
-                            .bind(mpath)
-                            .fetch_all(&mut *connection)
-                            .await?,
-                        sqlx::query_scalar::<_, String>(DOCUMENTS_IN_LIBRARY)
-                            .bind(fonds)
-                            .bind(mpath)
-                            .fetch_all(&mut *connection)
-                            .await?,
-                    ),
-                    None => (
-                        Vec::new(),
-                        sqlx::query_scalar::<_, String>(ELEMENTS_AT_URL)
-                            .bind(fonds)
-                            .bind(url)
-                            .fetch_all(&mut *connection)
-                            .await?,
-                    ),
-                };
+                let (collections, elements): (Vec<_>, Vec<_>) = found
+                    .into_iter()
+                    .partition(|&(is_collection, _)| is_collection == 1);
+                let library_mpaths = collections.into_iter().map(|(_, mpath)| mpath).collect();
+                let initial = topmost(elements.into_iter().map(|(_, mpath)| mpath).collect());
+                // The table of contents can leave out the elements inside a
+                // document it lists, such as the sections of a document
+                // published as one page: they are found below it by mpath.
                 let doc_mpaths = sqlx::query_scalar::<_, String>(DOC_MPATHS_UNDER)
                     .bind(serde_json::to_string(&initial)?)
                     .fetch_all(&mut *connection)
@@ -458,7 +463,7 @@ async fn dates_for_mpaths(
 #[cfg(test)]
 #[expect(clippy::inline_modules, reason = "tests")]
 mod tests {
-    use super::{ElementChange, ElementChangeRow};
+    use super::{topmost, ElementChange, ElementChangeRow};
 
     /// A row that holds only the build reason column for the test.
     fn row_with_build_reasons(build_reasons: Option<&str>) -> ElementChangeRow {
@@ -491,5 +496,14 @@ mod tests {
         let change = ElementChange::from(row_with_build_reasons(None));
 
         assert!(change.build_reasons.is_empty());
+    }
+
+    #[test]
+    fn topmost_where_mpaths_are_below_others_expect_only_the_highest() {
+        let mpaths = ["B|2|", "A|", "A|1|", "B|", "AB|", "A|1|a|"]
+            .map(str::to_owned)
+            .to_vec();
+
+        assert_eq!(topmost(mpaths), vec!["AB|", "A|", "B|"]);
     }
 }

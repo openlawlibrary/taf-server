@@ -110,7 +110,9 @@ async fn fetch_feed_body(
         return (StatusCode::NOT_FOUND, UNAVAILABLE_BODY.to_owned());
     };
 
-    let scope = match element_change::Manager::scope_of_url(db, url, fonds).await {
+    let scope = match element_change::Manager::scope_of_url(db, url, fonds, &current_publication.id)
+        .await
+    {
         Ok(scope) if scope.is_empty() => {
             tracing::warn!("Nothing recorded at '{url}' in fonds: {fonds}");
             return (StatusCode::NOT_FOUND, UNAVAILABLE_BODY.to_owned());

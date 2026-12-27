@@ -13,12 +13,18 @@ pub mod manager;
 /// Trait that reads the changes recorded at a URL and below it.
 #[async_trait]
 pub trait Manager {
-    /// What a feed of `url` covers. Empty if the archive holds no collection
-    /// and no element at `url`.
+    /// What a feed of `url` covers in a publication: what is at `url` and
+    /// below it in the publication's table of contents. Empty if the archive
+    /// holds no collection and no element there.
     ///
     /// # Errors
     /// Errors if the connection to the database fails.
-    async fn scope_of_url(&self, url: &str, fonds: &str) -> anyhow::Result<FeedScope>;
+    async fn scope_of_url(
+        &self,
+        url: &str,
+        fonds: &str,
+        publication_id: &str,
+    ) -> anyhow::Result<FeedScope>;
 
     /// How many changes [`Manager::find_changes_in_scope`] would return, and
     /// how many of them are in the newest version.
@@ -47,10 +53,11 @@ pub trait Manager {
 /// Every collection and element a feed covers, by materialized path.
 #[derive(Debug)]
 pub struct FeedScope {
-    /// The collection at the URL and every collection below it.
+    /// The collections at the URL and below it in the table of contents.
     pub library_mpaths: Vec<String>,
-    /// The documents in those collections, or else the elements at the URL,
-    /// with every element below them.
+    /// The elements at the URL and below it in the table of contents, with
+    /// every element below them by mpath, such as the sections of a document
+    /// the table of contents lists without them.
     pub doc_mpaths: Vec<String>,
 }
 

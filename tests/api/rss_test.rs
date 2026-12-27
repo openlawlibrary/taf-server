@@ -96,6 +96,36 @@ async fn insert_title(db: &DatabaseConnection, date: &str, url: &str, title: &st
     .unwrap();
 }
 
+/// Lists `children` under `parent` in the test publication's table of
+/// contents, from its first version on.
+async fn insert_toc_children(db: &DatabaseConnection, parent: &str, children: &[&str]) {
+    for (position, child) in children.iter().enumerate() {
+        for url in [parent, child] {
+            sqlx::query("INSERT OR IGNORE INTO element_url (fonds, url) VALUES (?, ?)")
+                .bind(FONDS)
+                .bind(url)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO element_position (url_id, parent_url_id, publication_id, version, position) \
+             VALUES ((SELECT id FROM element_url WHERE fonds = ? AND url = ?), \
+                     (SELECT id FROM element_url WHERE fonds = ? AND url = ?), ?, ?, ?)",
+        )
+        .bind(FONDS)
+        .bind(child)
+        .bind(FONDS)
+        .bind(parent)
+        .bind(PUBLICATION)
+        .bind("2024-03-15")
+        .bind(i64::try_from(position).unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+}
+
 /// Records one change to one element in one version.
 async fn insert_change(
     db: &DatabaseConnection,
@@ -277,6 +307,32 @@ async fn initialize_feed_archive() -> TempDir {
 
     // The collection at the fonds root.
     insert_library(&db, ROOT_MPATH, "/").await;
+
+    // The table of contents: the root lists every path, the collection of
+    // documents its manual, and the document its sections.
+    insert_toc_children(
+        &db,
+        "/",
+        &[
+            FEED_URL,
+            "/test/rss/feedback",
+            COLLECTION_URL,
+            DOCS_URL,
+            QUIET_URL,
+        ],
+    )
+    .await;
+    insert_toc_children(&db, DOCS_URL, &[MANUAL_URL]).await;
+    insert_toc_children(
+        &db,
+        FEED_URL,
+        &[
+            "/test/rss/feed/1-101",
+            "/test/rss/feed/1-102",
+            "/test/rss/feed#IV",
+        ],
+    )
+    .await;
 
     archive_path
 }
@@ -629,6 +685,21 @@ async fn test_feed_of_the_fonds_root_covers_every_path() {
     // that holds no document, the two changes to the document in the other
     // collection, and the one change of that collection the feed keeps.
     assert_eq!(body.matches("<item>").count(), 12, "{body}");
+}
+
+#[actix_web::test]
+async fn test_feed_of_a_collection_covers_what_its_table_of_contents_lists() {
+    let archive_path = initialize_feed_archive().await;
+    let db = common::get_db(archive_path.path()).await;
+    // A document whose url is not below the collection's, listed under it.
+    insert_toc_children(&db, COLLECTION_URL, &["/test/rss/feedback"]).await;
+
+    let (status, _, body) = get_feed(archive_path.path(), "/test/rss/shelf.rss").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("New: Feedback Form"), "{body}");
+    assert!(body.contains("New collection: Shelf of Things"), "{body}");
+    assert!(!body.contains("Test Feed"), "{body}");
 }
 
 #[actix_web::test]
