@@ -82,8 +82,8 @@ pub struct ElementChange {
     pub doc_mpath: String,
     /// The url of the element that changed.
     pub url: String,
-    /// The title in this version. `None` for a version the ingest took
-    /// before the server stored titles.
+    /// The url's title in this version, from the publication's table of
+    /// contents. `None` if the table of contents has none for it.
     pub title: Option<String>,
     /// All that happened to the element in this version, as
     /// [`Status`](crate::db::models::status::Status) integers, sorted and

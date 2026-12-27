@@ -73,15 +73,27 @@ async fn insert_element(db: &DatabaseConnection, mpath: &str, url: &str) {
     .unwrap();
 }
 
-/// Records the name of an element in one version.
+/// Records the name of an element from one version on, as the table of
+/// contents read from the HTML does.
 async fn insert_title(db: &DatabaseConnection, date: &str, url: &str, title: &str) {
-    sqlx::query("INSERT OR REPLACE INTO element_title (publication_version_id, url, title) VALUES (?, ?, ?)")
-        .bind(format!("pv-{date}"))
+    sqlx::query("INSERT OR IGNORE INTO element_url (fonds, url) VALUES (?, ?)")
+        .bind(FONDS)
         .bind(url)
-        .bind(title)
         .execute(&db.pool)
         .await
         .unwrap();
+    sqlx::query(
+        "INSERT OR REPLACE INTO element_title (url_id, publication_id, version, title) \
+         VALUES ((SELECT id FROM element_url WHERE fonds = ? AND url = ?), ?, ?, ?)",
+    )
+    .bind(FONDS)
+    .bind(url)
+    .bind(PUBLICATION)
+    .bind(date)
+    .bind(title)
+    .execute(&db.pool)
+    .await
+    .unwrap();
 }
 
 /// Records one change to one element in one version.

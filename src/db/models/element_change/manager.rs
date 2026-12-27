@@ -112,7 +112,8 @@ const COUNT_CHANGES_IN_SCOPE: &str = "
 /// stays, because no document below it reports that.
 ///
 /// The page is cut before the titles and build reasons are read, so they
-/// are read for its rows only.
+/// are read for its rows only. A row's title is its url's newest title in
+/// the publication's table of contents at or before the row's version.
 ///
 /// `$1` to `$3` are as in [`COUNT_CHANGES_IN_SCOPE`]. `$4` is the limit and
 /// `$5` the offset.
@@ -121,7 +122,14 @@ const FIND_CHANGES_IN_SCOPE: &str = "
         page.codified_date AS codified_date,
         page.doc_mpath AS doc_mpath,
         page.url AS url,
-        et.title AS title,
+        (SELECT t.title FROM element_title t
+            JOIN element_url u ON u.id = t.url_id
+            WHERE u.url = page.url
+                AND u.fonds = (SELECT fonds FROM publication WHERE id = $1)
+                AND t.publication_id = $1
+                AND t.version <= page.codified_date
+            ORDER BY t.version DESC
+            LIMIT 1) AS title,
         page.statuses AS statuses,
         page.change_reason AS change_reason,
         (SELECT group_concat(dbr.reason, char(31))
@@ -178,9 +186,6 @@ const FIND_CHANGES_IN_SCOPE: &str = "
     ORDER BY codified_date DESC, url ASC, doc_mpath ASC
     LIMIT $4 OFFSET $5
     ) page
-    LEFT JOIN element_title et
-        ON et.publication_version_id = page.publication_version_id
-        AND et.url = page.url
     ORDER BY page.codified_date DESC, page.url ASC, page.doc_mpath ASC
 ";
 
