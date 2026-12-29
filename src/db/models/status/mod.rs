@@ -51,6 +51,17 @@ impl Status {
             _ => None,
         }
     }
+
+    /// Lowercase token for JSON responses.
+    #[must_use]
+    pub const fn as_api_str(&self) -> &'static str {
+        match *self {
+            Self::ElementAdded => "added",
+            Self::ElementEffective => "effective",
+            Self::ElementChanged => "changed",
+            Self::ElementRemoved => "removed",
+        }
+    }
 }
 
 #[cfg(test)]

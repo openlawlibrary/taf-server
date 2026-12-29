@@ -88,7 +88,14 @@ impl DatabaseConnection {
                     // This is a per-connection SQLite setting (not persisted to the file),
                     // so it must be applied here rather than in a one-off PRAGMA query.
                     sqlx::query("PRAGMA foreign_keys = ON")
-                        .execute(conn)
+                        .execute(&mut *conn)
+                        .await?;
+                    // Memory-mapped reads share the OS page cache between the
+                    // pool's connections. With the default reads, a connection
+                    // that has not read a page yet pays a system call for it:
+                    // a menu query took 6 s on one and 0.5 s on another.
+                    sqlx::query("PRAGMA mmap_size = 2147418112")
+                        .execute(&mut *conn)
                         .await?;
                     Ok(())
                 })
