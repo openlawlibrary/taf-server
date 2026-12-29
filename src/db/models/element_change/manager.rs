@@ -1,10 +1,11 @@
 //! Manager for the read-only view of the element changes.
 use async_trait::async_trait;
 
-use super::{ChangeCounts, ElementChange, FeedScope};
+use super::{ChangeCounts, ElementChange, FeedScope, MenuNode, TocPlace};
 use crate::db::{DatabaseConnection, DatabaseKind};
 use sqlx::QueryBuilder;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 /// The character between the build reasons of one change. The Unit
 /// Separator, which a build reason, an RDF token, cannot contain.
@@ -184,6 +185,143 @@ const FIND_CHANGES_IN_SCOPE: &str = "
     LIMIT $4 OFFSET $5
     ) page
     ORDER BY page.codified_date DESC, page.url ASC, page.doc_mpath ASC
+";
+
+/// Every change in a [`FeedScope`] in chosen versions, without paging, by
+/// URL. The menu reads it: no build reasons or notes, and titles for every
+/// row. Its `{version_filter}` says which versions: see
+/// [`FIND_CHANGES_IN_VERSION_IN_SCOPE`] and
+/// [`FIND_CHANGES_BETWEEN_VERSIONS_IN_SCOPE`].
+///
+/// `$1` to `$3` are as in [`COUNT_CHANGES_IN_SCOPE`]. An element changed in
+/// several of the versions comes once for each, newest first.
+///
+/// The document stream starts from the scope's mpaths, each an indexed read
+/// of its changes, with `CROSS JOIN` keeping that order: filtering every
+/// change of the publication by the scope instead takes seconds.
+const CHANGES_IN_VERSIONS_IN_SCOPE: &str = "
+    SELECT codified_date, doc_mpath, url, title, statuses,
+           NULL AS change_reason, NULL AS build_reasons, is_collection
+    FROM (
+    SELECT
+        pv.version AS codified_date,
+        dc.doc_mpath AS doc_mpath,
+        de.url AS url,
+        (SELECT t.title FROM element_title t
+            JOIN element_url u ON u.id = t.url_id
+            WHERE u.url = de.url
+                AND u.fonds = (SELECT fonds FROM publication WHERE id = $1)
+                AND t.publication_id = $1
+                AND t.version <= pv.version
+            ORDER BY t.version DESC
+            LIMIT 1) AS title,
+        group_concat(dc.status) AS statuses,
+        0 AS is_collection
+    FROM json_each($2) scoped
+    CROSS JOIN document_change dc
+        ON dc.doc_mpath = scoped.value
+    CROSS JOIN publication_has_publication_versions phpv
+        ON dc.publication_version_id = phpv.publication_version_id
+    CROSS JOIN publication_version pv
+        ON phpv.publication_version_id = pv.id
+    CROSS JOIN document_element de
+        ON de.doc_mpath = dc.doc_mpath
+    WHERE phpv.publication_id = $1
+        AND {version_filter}
+    GROUP BY dc.publication_version_id, dc.doc_mpath
+    UNION ALL
+    SELECT
+        pv.version AS codified_date,
+        lc.library_mpath AS doc_mpath,
+        lib.url AS url,
+        (SELECT t.title FROM element_title t
+            JOIN element_url u ON u.id = t.url_id
+            WHERE u.url = lib.url
+                AND u.fonds = (SELECT fonds FROM publication WHERE id = $1)
+                AND t.publication_id = $1
+                AND t.version <= pv.version
+            ORDER BY t.version DESC
+            LIMIT 1) AS title,
+        group_concat(lc.status) AS statuses,
+        1 AS is_collection
+    FROM library_change lc
+    JOIN publication_has_publication_versions phpv
+        ON lc.publication_version_id = phpv.publication_version_id
+    JOIN publication_version pv
+        ON phpv.publication_version_id = pv.id
+    JOIN library lib
+        ON lib.mpath = lc.library_mpath
+    WHERE phpv.publication_id = $1
+        AND {version_filter}
+        AND lc.library_mpath IN (SELECT value FROM json_each($3))
+        AND (CAST(lc.status AS INTEGER) = 0 OR NOT EXISTS (
+            SELECT 1
+            FROM changed_library_document cld
+            JOIN document_change dc2
+                ON dc2.id = cld.document_change_id
+            WHERE cld.library_mpath = lc.library_mpath
+                AND dc2.publication_version_id = lc.publication_version_id
+        ))
+    GROUP BY lc.publication_version_id, lc.library_mpath
+    )
+    ORDER BY url ASC, doc_mpath ASC, codified_date DESC
+";
+
+/// [`CHANGES_IN_VERSIONS_IN_SCOPE`] for one version: `$4`.
+static FIND_CHANGES_IN_VERSION_IN_SCOPE: LazyLock<String> =
+    LazyLock::new(|| CHANGES_IN_VERSIONS_IN_SCOPE.replace("{version_filter}", "pv.version = $4"));
+
+/// [`CHANGES_IN_VERSIONS_IN_SCOPE`] for the versions after `$4`, up to and
+/// including `$5`: what changed from the version of `$4` to that of `$5`.
+static FIND_CHANGES_BETWEEN_VERSIONS_IN_SCOPE: LazyLock<String> = LazyLock::new(|| {
+    CHANGES_IN_VERSIONS_IN_SCOPE.replace("{version_filter}", "pv.version > $4 AND pv.version <= $5")
+});
+
+/// The URL of each element in `$1`, a JSON array of mpaths. `CROSS JOIN`
+/// keeps each a lookup by key, whatever the statistics say.
+const FIND_ELEMENT_URLS: &str = "
+    SELECT de.doc_mpath, de.url
+    FROM json_each($1) wanted
+    CROSS JOIN document_element de ON de.doc_mpath = wanted.value
+";
+
+/// Each place, in any version of publication `$3`, of the URLs in `$1`, a
+/// JSON array, and of every URL above them. `$2` is the fonds.
+const FIND_PLACES_ABOVE: &str = "
+    WITH RECURSIVE above(url_id) AS (
+        SELECT u.id
+        FROM json_each($1) wanted
+        CROSS JOIN element_url u ON u.fonds = $2 AND u.url = wanted.value
+        UNION
+        SELECT p.parent_url_id
+        FROM above
+        CROSS JOIN element_position p
+            ON p.publication_id = $3 AND p.url_id = above.url_id
+    )
+    SELECT child.url AS url, parent.url AS parent_url, p.version, p.position
+    FROM above
+    CROSS JOIN element_position p
+        ON p.publication_id = $3 AND p.url_id = above.url_id
+    CROSS JOIN element_url child ON child.id = p.url_id
+    CROSS JOIN element_url parent ON parent.id = p.parent_url_id
+";
+
+/// Each URL in `$1`, a JSON array, with whether a collection is at it and
+/// its newest title in publication `$3` at or before `$4`. `$2` is the
+/// fonds.
+const FIND_MENU_NODES: &str = "
+    SELECT
+        wanted.value AS url,
+        EXISTS (SELECT 1 FROM library lib
+            WHERE lib.url = wanted.value AND lib.fonds = $2) AS is_collection,
+        (SELECT t.title
+            FROM element_url u
+            CROSS JOIN element_title t ON t.url_id = u.id
+            WHERE u.fonds = $2 AND u.url = wanted.value
+                AND t.publication_id = $3 AND t.version <= $4
+            ORDER BY t.version DESC
+            LIMIT 1) AS title
+    FROM json_each($1) wanted
 ";
 
 /// One row of the query, with its build reasons still joined into one.
@@ -366,6 +504,145 @@ impl super::Manager for DatabaseConnection {
             })
             .collect())
     }
+
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_changes_in_version_in_scope(
+        &self,
+        scope: &FeedScope,
+        publication_id: &str,
+        version: &str,
+    ) -> anyhow::Result<Vec<ElementChange>> {
+        changes_in_versions_in_scope(
+            self,
+            FIND_CHANGES_IN_VERSION_IN_SCOPE.as_str(),
+            scope,
+            publication_id,
+            &[version],
+        )
+        .await
+    }
+
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_changes_between_versions_in_scope(
+        &self,
+        scope: &FeedScope,
+        publication_id: &str,
+        after: &str,
+        up_to: &str,
+    ) -> anyhow::Result<Vec<ElementChange>> {
+        changes_in_versions_in_scope(
+            self,
+            FIND_CHANGES_BETWEEN_VERSIONS_IN_SCOPE.as_str(),
+            scope,
+            publication_id,
+            &[after, up_to],
+        )
+        .await
+    }
+
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_element_urls(
+        &self,
+        doc_mpaths: &[String],
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let wanted = serde_json::to_string(doc_mpaths)?;
+        Ok(match self.kind {
+            DatabaseKind::Sqlite => {
+                let mut connection = self.pool.acquire().await?;
+                sqlx::query_as::<_, (String, String)>(FIND_ELEMENT_URLS)
+                    .bind(wanted)
+                    .fetch_all(&mut *connection)
+                    .await?
+            }
+        })
+    }
+
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_places_above(
+        &self,
+        urls: &[String],
+        fonds: &str,
+        publication_id: &str,
+    ) -> anyhow::Result<Vec<TocPlace>> {
+        let wanted = serde_json::to_string(urls)?;
+        Ok(match self.kind {
+            DatabaseKind::Sqlite => {
+                let mut connection = self.pool.acquire().await?;
+                sqlx::query_as::<_, TocPlace>(FIND_PLACES_ABOVE)
+                    .bind(wanted)
+                    .bind(fonds)
+                    .bind(publication_id)
+                    .fetch_all(&mut *connection)
+                    .await?
+            }
+        })
+    }
+
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_menu_nodes(
+        &self,
+        urls: &[String],
+        fonds: &str,
+        publication_id: &str,
+        version: &str,
+    ) -> anyhow::Result<Vec<MenuNode>> {
+        let wanted = serde_json::to_string(urls)?;
+        let rows = match self.kind {
+            DatabaseKind::Sqlite => {
+                let mut connection = self.pool.acquire().await?;
+                sqlx::query_as::<_, (String, i64, Option<String>)>(FIND_MENU_NODES)
+                    .bind(wanted)
+                    .bind(fonds)
+                    .bind(publication_id)
+                    .bind(version)
+                    .fetch_all(&mut *connection)
+                    .await?
+            }
+        };
+        Ok(rows
+            .into_iter()
+            .map(|(url, is_collection, title)| MenuNode {
+                url,
+                is_collection: is_collection != 0,
+                title,
+            })
+            .collect())
+    }
+}
+
+/// Runs `sql`, a menu query over a [`FeedScope`], with the `versions` it
+/// binds from `$4` on. Empty for an empty scope.
+async fn changes_in_versions_in_scope(
+    db: &DatabaseConnection,
+    sql: &'static str,
+    scope: &FeedScope,
+    publication_id: &str,
+    versions: &[&str],
+) -> anyhow::Result<Vec<ElementChange>> {
+    if scope.is_empty() {
+        return Ok(Vec::new());
+    }
+    let doc_mpaths = serde_json::to_string(&scope.doc_mpaths)?;
+    let library_mpaths = serde_json::to_string(&scope.library_mpaths)?;
+    let rows = match db.kind {
+        DatabaseKind::Sqlite => {
+            let mut connection = db.pool.acquire().await?;
+            let mut query = sqlx::query_as::<_, ElementChangeRow>(sql)
+                .bind(publication_id)
+                .bind(doc_mpaths)
+                .bind(library_mpaths);
+            for version in versions {
+                query = query.bind(*version);
+            }
+            query.fetch_all(&mut *connection).await?
+        }
+    };
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 /// The head of the query that reads the dates on which document elements

@@ -26,11 +26,15 @@ and this project adheres to a _modified_ form of _[Semantic Versioning][semver]_
   keeps its place; a version that reorders the children starts a new order. Publications are
   read in parallel, and a publication is read again only when its HTML commits change; a
   revoked publication's rows are deleted ([#154])
+- Add a menu of the elements changed below a path, in one version or between two compared
+  dates, to `/_api/versions`, with url indexes to keep it fast ([#153])
 
 ### Changed
 
 - `element_title` is read from the HTML `index.json` files instead of the RDF, with a row only
   when a url's title changes within a publication ([#154])
+- `/_api/versions` resolves the active version to the publication's newest version on or
+  before the requested date, and returns 404 when there is none ([#153])
 
 ### Fixed
 
@@ -38,6 +42,7 @@ and this project adheres to a _modified_ form of _[Semantic Versioning][semver]_
 
 [#151]: https://github.com/openlawlibrary/taf-server/pull/151
 [#152]: https://github.com/openlawlibrary/taf-server/pull/152
+[#153]: https://github.com/openlawlibrary/taf-server/pull/153
 [#154]: https://github.com/openlawlibrary/taf-server/pull/154
 
 ## [v0.8.1]

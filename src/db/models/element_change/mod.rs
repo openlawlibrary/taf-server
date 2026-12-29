@@ -48,6 +48,65 @@ pub trait Manager {
         limit: usize,
         offset: usize,
     ) -> anyhow::Result<Vec<ElementChange>>;
+
+    /// Every change in `scope` in `version`, ordered by URL.
+    ///
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_changes_in_version_in_scope(
+        &self,
+        scope: &FeedScope,
+        publication_id: &str,
+        version: &str,
+    ) -> anyhow::Result<Vec<ElementChange>>;
+
+    /// Every change in `scope` in the versions after `after`, up to and
+    /// including `up_to`: what changed from one to the other. Ordered by URL;
+    /// an element changed in several of them comes once for each, newest
+    /// first.
+    ///
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_changes_between_versions_in_scope(
+        &self,
+        scope: &FeedScope,
+        publication_id: &str,
+        after: &str,
+        up_to: &str,
+    ) -> anyhow::Result<Vec<ElementChange>>;
+
+    /// The mpath and URL of each element in `doc_mpaths`.
+    ///
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_element_urls(
+        &self,
+        doc_mpaths: &[String],
+    ) -> anyhow::Result<Vec<(String, String)>>;
+
+    /// Each place `urls` and every URL above them had in a publication's
+    /// table of contents, in any version.
+    ///
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_places_above(
+        &self,
+        urls: &[String],
+        fonds: &str,
+        publication_id: &str,
+    ) -> anyhow::Result<Vec<TocPlace>>;
+
+    /// What the menu shows for each of `urls`, titles as of `version`.
+    ///
+    /// # Errors
+    /// Errors if the connection to the database fails.
+    async fn find_menu_nodes(
+        &self,
+        urls: &[String],
+        fonds: &str,
+        publication_id: &str,
+        version: &str,
+    ) -> anyhow::Result<Vec<MenuNode>>;
 }
 
 /// Every collection and element a feed covers, by materialized path.
@@ -67,6 +126,30 @@ impl FeedScope {
     pub fn is_empty(&self) -> bool {
         self.library_mpaths.is_empty() && self.doc_mpaths.is_empty()
     }
+}
+
+/// The place of a URL under one parent in a table of contents.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct TocPlace {
+    /// The URL.
+    pub url: String,
+    /// Its parent's URL.
+    pub parent_url: String,
+    /// The version the place is from.
+    pub version: String,
+    /// Its position among the parent's children.
+    pub position: i64,
+}
+
+/// What the menu shows for a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuNode {
+    /// The URL.
+    pub url: String,
+    /// A collection is at it.
+    pub is_collection: bool,
+    /// Its title, if the table of contents has one.
+    pub title: Option<String>,
 }
 
 /// How many changes a feed holds, and how many are in its newest version.
